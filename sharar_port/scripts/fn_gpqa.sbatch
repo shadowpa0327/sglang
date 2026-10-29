@@ -12,7 +12,7 @@
 #SBATCH --cpus-per-task=144
 #SBATCH -t 1-00:00:00
 #SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/fn_gpqa_%j.out
-PORT_ROOT=$HOME/sglang/sharar_port
+PORT_ROOT=/ddn/scratch/cornell/cchang/sglang-fn-soft/sharar_port  # the soft-rule branch
 export ENV_SH=$PORT_ROOT/scripts/env_gb200.sh PORT_ROOT
 source $ENV_SH
 EVAL=/ddn/scratch/cornell/cchang/sharar-eval
@@ -20,7 +20,7 @@ export SHARAR_RESULTS=/ddn/scratch/cornell/cchang/sharar_results
 CAPS=${CAPS:-248}; SEEDS=${SEEDS:-"0 1 2"}; CONC=${CONC:-16}; TASK=${TASK:-gpqa}  # gpqa or lcb_v6
 MAXCAP=$(for c in $CAPS; do echo $c; done | sort -n | tail -1)
 export CTX=$(( (MAXCAP + 8) * 1024 ))  # the longest cap plus room for the prompt
-COMMIT=$(git -C $HOME/sglang rev-parse --short HEAD)$(git -C $HOME/sglang diff --quiet || echo -dirty)
+COMMIT=$(git -C $PORT_ROOT rev-parse --short HEAD)$(git -C $PORT_ROOT diff --quiet || echo -dirty)
 mkdir -p $PORT_ROOT/logs $PORT_ROOT/results $PORT_ROOT/runs
 FETCHED=$PORT_ROOT/logs/datasets_fetched_$SLURM_JOB_ID
 (cd $EVAL && VIRTUAL_ENV= HF_HUB_OFFLINE=0 HF_TOKEN=$(cat $HF_HOME/token) ~/.local/bin/uv run --frozen sharar-eval datasets fetch > $PORT_ROOT/logs/datasets_fetch_$SLURM_JOB_ID.log 2>&1 \

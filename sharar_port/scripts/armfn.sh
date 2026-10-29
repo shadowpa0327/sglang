@@ -29,6 +29,8 @@ case $arm in
   w3trunk)   export SGLANG_SHARAR_W3=$W3 ;;                                                  # 3-bit trunk, NVFP4 experts
   w3experts) export SGLANG_SHARAR_W3=$W3 SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_W3_TRUNK=0 ;;  # 3-bit experts, BF16 trunk
   relax) export SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 ;;
+  fastqadsoft*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadsoft}  # fastqad with the soft roll (fastqadsoft0.5: s = 0.5)
+                export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
   *) echo "unknown arm $arm"; exit 2 ;;
 esac
 CTX=${CTX:-40960} MAXRUN=${MAXRUN:-16} exec $PORT_ROOT/scripts/serve.sh flashnext $gpus $port fn-$arm \
