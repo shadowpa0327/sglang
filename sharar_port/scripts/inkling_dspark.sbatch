@@ -57,15 +57,17 @@ curl -s http://127.0.0.1:$port/v1/chat/completions -H 'Content-Type: application
   | $ENV/bin/python -c "import json,sys; m=json.load(sys.stdin)['choices'][0]['message']; print('smoke:', repr((m.get('content') or '')[-200:]), '| reasoning chars', len(m.get('reasoning_content') or ''))"
 HF_HUB=$S/hf_home/hub $S/envs/sglang-sharar/bin/python -I $HOME/sglang/sharar_port/scripts/gsm8k_quick.py http://127.0.0.1:$port 100 $HOME/sglang/sharar_port/results/gsm8k_inkling_${SPEC:-DSPARK}_${SLURM_JOB_ID}.json
 grep -oE "accept len: [0-9.]+|accept_len[^,]{0,20}" $log | tail -3
-# thinking on through sharar-eval's chat_template_kwargs: does the reasoning come back separated?
-curl -s http://127.0.0.1:$port/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"x","messages":[{"role":"user","content":"What is 17*23? Think it through."}],"max_tokens":4096,"temperature":1.0,"top_p":0.95,"chat_template_kwargs":{"enable_thinking":true}}' \
+# Inkling's thinking switch is reasoning_effort (template default 0.9; xhigh = 0.99): does the reasoning come back separated?
+curl -s http://127.0.0.1:$port/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"x","messages":[{"role":"user","content":"What is 17*23? Think it through."}],"max_tokens":4096,"temperature":1.0,"chat_template_kwargs":{"reasoning_effort":"xhigh"}}' \
   | $ENV/bin/python -c "import json,sys; c=json.load(sys.stdin); m=c['choices'][0]['message']; print('thinking probe: reasoning chars', len(m.get('reasoning_content') or ''), '| answer', repr((m.get('content') or '')[-120:]), '| tokens', c['usage']['completion_tokens'])"
-# GPQA Diamond: sharar-eval, thinking on, T 1.0 / top-p 0.95, cap 120K inside the 131,072 context, seeds in parallel
+# GPQA Diamond as Thinking Machines evaluates Inkling: temperature 1.0 only (the checkpoint's generation_config: no top-p,
+# no top-k), reasoning effort 0.99 (xhigh); sharar-eval, cap 120K inside the 131,072 context, seeds in parallel
 EVAL=$S/sharar-eval RUNS=$S/sharar_port/runs_inkling; mkdir -p $RUNS
 for seed in ${SEEDS:-0 1 2}; do
   tag=ik-${SPEC:-dspark}-g120k-s$seed
   (cd $EVAL && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run --url http://127.0.0.1:$port \
-    --plain --model inkling-2-mini --label $tag --tasks gpqa --thinking --temperature 1.0 --seed $seed --max-tokens 122880 \
+    --plain --model inkling-2-mini --label $tag --tasks gpqa --thinking --reasoning-effort xhigh --temperature 1.0 \
+    --top-p 1 --top-k 0 --seed $seed --max-tokens 122880 \
     --concurrency 16 --engine "sglang main+#51926+sharar-port@$(git -C $WT rev-parse --short HEAD) gb200 ${SPEC:-DSPARK}" \
     --out $RUNS/$tag > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1; echo "[$(date -Is)] $tag rc=$? $(tail -2 $LOGS/eval_${tag}_${SLURM_JOB_ID}.log | tr '\n' ' ' | cut -c1-220)") &
 done
