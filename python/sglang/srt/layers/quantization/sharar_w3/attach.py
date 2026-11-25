@@ -392,7 +392,7 @@ def route_budget_sigmoid(logits: torch.Tensor, bias: torch.Tensor | None, k: int
         fill = torch.where(real[:, None], fill, cand[:1, :1].expand(r, k))
     ids = torch.cat([fill, fill[:, :1]], 1).scatter_(1, dest, cand)[:, :k]
     w = torch.zeros(r, k + 1, dtype=torch.float32, device=dev).scatter_(1, dest, w_kept)[:, :k]
-    return ids.to(torch.int32), w
+    return ids.to(torch.int32).contiguous(), w.contiguous()  # [:, :k] slices: the expert kernels index rows by k
 
 
 class BudgetSigmoidGate(torch.nn.Module):
@@ -421,7 +421,7 @@ class BudgetSigmoidGate(torch.nn.Module):
         logits, _ = route_topk(partials, g.bias, g.topk)  # the router logits, summed as the gate sums them
         ids, w = route_budget_sigmoid(logits, g.bias, g.topk, self.keep, self.budget, slots, steps,
                                       per_request=self.per_request, repeat=True)
-        return w * g.route_scale * g._one, ids
+        return (w * g.route_scale * g._one).contiguous(), ids
 
 
 class BudgetTopK:
