@@ -15,6 +15,10 @@ N_ITEMS = {"gpqa": 198, "lcb_v6_2408_2505": 454}  # a seed is complete with all 
 DRAFTER = {"dspark": "DSpark", "dflash2": "DFlash2"}
 
 
+def sweep_dirs(kind):  # sweep_<kind> and sweep_<kind>_<task> for known tasks only: never a quarantined folder
+    return [f"{RUNS}/sweep_{kind}"] + [f"{RUNS}/sweep_{kind}_{t}" for t in N_ITEMS if t != "gpqa"]
+
+
 def task_of(run_dir):
     tasks = [os.path.basename(os.path.dirname(f)) for f in glob.glob(f"{run_dir}/*/s*.json")]
     return tasks[0] if tasks else "gpqa"
@@ -31,7 +35,7 @@ def items(run_dir):
 
 def accept_soft():  # (sweep directory, drafter, code) -> accept length, averaged over the config's servers
     acc = defaultdict(list)
-    for p in glob.glob(f"{RUNS}/sweep_soft*/accept.tsv"):
+    for p in [f"{d}/accept.tsv" for d in sweep_dirs("soft") if os.path.exists(f"{d}/accept.tsv")]:
         for line in open(p):
             job, drafter, rule, code, mean, n = line.rstrip("\n").split("\t")
             if mean != "nan":
@@ -39,12 +43,13 @@ def accept_soft():  # (sweep directory, drafter, code) -> accept length, average
     return {k: round(statistics.mean(v), 3) for k, v in acc.items()}
 
 
-def accept_moe():
+def accept_moe():  # (sweep directory, drafter, moe, batch, seed) -> mean accept length
     acc = {}
-    p = f"{RUNS}/sweep_moe/accept.tsv"
-    for line in open(p) if os.path.exists(p) else []:
-        job, drafter, moe, b, seed, mean, n = line.rstrip("\n").split("\t")
-        acc[(drafter, moe, b, seed)] = float(mean)
+    for p in [f"{d}/accept.tsv" for d in sweep_dirs("moe") if os.path.exists(f"{d}/accept.tsv")]:
+        for line in open(p):
+            job, drafter, moe, b, seed, mean, n = line.rstrip("\n").split("\t")
+            if mean != "nan":
+                acc[(os.path.basename(os.path.dirname(p)), drafter, moe, b, seed)] = float(mean)
     return acc
 
 
@@ -70,7 +75,7 @@ for d in sorted(glob.glob(f"{RUNS}/ik-dspark-g120k-s[0-9]")):
     runs.append(dict(sweep="baseline", drafter="DSpark", setting="exact", rule="exact", gate="", s="", keep="", per_request="",
                      budget="", batch=16, cap_k=120, seed=int(d[-1]), dir=d, accept_len=log_accept(BASE_LOGS.format(seed=d[-1]))))
 sa = accept_soft()
-for d in sorted(glob.glob(f"{RUNS}/sweep_soft/ik-*-g*k-s[0-9]") + glob.glob(f"{RUNS}/sweep_soft_*/ik-*-g*k-s[0-9]")):
+for d in sorted(x for sd in sweep_dirs("soft") for x in glob.glob(f"{sd}/ik-*-g*k-s[0-9]")):
     m = re.fullmatch(r"ik-(dspark|dflash2)-(.+?)(-lcb_v6_2408_2505)?-g(\d+)k-s(\d)", os.path.basename(d))
     drafter, code, _, cap_k, seed = m.groups()
     rule, gate, s = soft_rule(code)
@@ -78,13 +83,13 @@ for d in sorted(glob.glob(f"{RUNS}/sweep_soft/ik-*-g*k-s[0-9]") + glob.glob(f"{R
                      budget="", batch=16, cap_k=int(cap_k), seed=int(seed), dir=d,
                      accept_len=sa.get((os.path.basename(os.path.dirname(d)), drafter, code), "")))
 ma = accept_moe()
-for d in sorted(glob.glob(f"{RUNS}/sweep_moe/ik-*-b*-g*k-s[0-9]")):
-    m = re.fullmatch(r"ik-(dspark|dflash2)-m(\d+)_(\d+)_(\d+)-b(\d+)-g(\d+)k-s(\d)", os.path.basename(d))
-    drafter, keep, per, budget, b, cap_k, seed = m.groups()
+for d in sorted(x for sd in sweep_dirs("moe") for x in glob.glob(f"{sd}/ik-*-b*-g*k-s[0-9]")):
+    m = re.fullmatch(r"ik-(dspark|dflash2)-m(\d+)_(\d+)_(\d+)-b(\d+)(-lcb_v6_2408_2505)?-g(\d+)k-s(\d)", os.path.basename(d))
+    drafter, keep, per, budget, b, _, cap_k, seed = m.groups()
     moe = f"{keep}:{per}:{budget}"
     runs.append(dict(sweep="expert sharing", drafter=DRAFTER[drafter], setting=moe, rule="exact", gate="", s="", keep=int(keep),
                      per_request=int(per), budget=int(budget), batch=int(b), cap_k=int(cap_k), seed=int(seed), dir=d,
-                     accept_len=ma.get((drafter, moe, b, seed), "")))
+                     accept_len=ma.get((os.path.basename(os.path.dirname(d)), drafter, moe, b, seed), "")))
 
 LOGS = os.path.expanduser("~/sglang/sharar_port/logs")
 

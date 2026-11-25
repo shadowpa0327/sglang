@@ -7,6 +7,8 @@
 # (incoai/Inkling-2-Mini-DFlash2 @ 4f9088e). Sampling as Thinking Machines evaluates Inkling: T 1.0 only, effort 0.99,
 # cap 120K. Runs: runs_inkling/sweep_moe/ik-<drafter>-m<keep>_<per>_<budget>-b<B>-g120k-s<seed>; acceptance per run:
 # sweep_moe/accept.tsv. Usage: BATCH=4 sbatch inkling_moe_sweep.sbatch dspark/4:12:48/0 dflash2/2:6:24/1 ...
+# Env: TASK (default gpqa; another task writes to sweep_moe_<task>/, tags -b<B>-<task>-), MAXTOK (output cap, default
+# 122880; tags -g<cap/1024>k-), CTX (server context, default 131072)
 #SBATCH -J ik-moe
 #SBATCH -p beta
 #SBATCH --qos=priority
@@ -19,12 +21,15 @@
 S=/ddn/scratch/cornell/cchang
 WT=$S/sglang-inkling-moe
 LOGS=$HOME/sglang/sharar_port/logs
-OUT=$S/sharar_port/runs_inkling/sweep_moe; mkdir -p $OUT
+TASK=${TASK:-gpqa}; TT=$([ $TASK = gpqa ] || echo -$TASK)  # the task in run tags (GPQA's keep their names)
+MAXTOK=${MAXTOK:-122880}; CAPK=$((MAXTOK / 1024)); export CTX=${CTX:-131072}  # the servers read CTX
+[ $CTX -ge $((MAXTOK + 8192)) ] || { echo "context $CTX too small for max_tokens $MAXTOK plus a prompt"; exit 1; }
+OUT=$S/sharar_port/runs_inkling/sweep_moe$([ $TASK = gpqa ] || echo _$TASK); mkdir -p $OUT
 DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
 B=${BATCH:-4}
 REV="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)"
 Q=$LOGS/inkling_moe_queue_${SLURM_JOB_ID}; printf '%s\n' "$@" > $Q
-echo "[$(date -Is)] $(hostname) $REV batch $B: ${#@} units: $*"; nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
+echo "[$(date -Is)] $(hostname) $REV batch $B task $TASK max_tokens $MAXTOK context $CTX: ${#@} units: $*"; nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
 
 run_unit() {  # run_unit <gpu> <drafter/moe/seed>
   local g=$1 drafter moe seed spec extra pid log tag port=$((31000 + $1))
@@ -35,7 +40,7 @@ run_unit() {  # run_unit <gpu> <drafter/moe/seed>
     *) echo "[gpu $g] unknown drafter in $2"; return 1 ;;
   esac
   case $moe in *:*:*) ;; *) echo "[gpu $g] $2: sharing must be keep:per_request:budget"; return 1 ;; esac
-  tag=ik-$drafter-m${moe//:/_}-b$B-g120k-s$seed
+  tag=ik-$drafter-m${moe//:/_}-b$B$TT-g${CAPK}k-s$seed
   log=$LOGS/inkling_moe_server_${tag}_${SLURM_JOB_ID}.log
   local rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
   echo "[$(date -Is)] gpu $g: $tag ($rev)"
@@ -46,8 +51,8 @@ run_unit() {  # run_unit <gpu> <drafter/moe/seed>
     sleep 15; done
   grep -q "sharar MoE: .*'sharing': ($(echo $moe | sed 's/:/, /g'))" $log || echo "[gpu $g] $tag: WARNING no sharing attach line"
   (cd $S/sharar-eval && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run \
-    --url http://127.0.0.1:$port --plain --model inkling-2-mini --label $tag --tasks gpqa --thinking --reasoning-effort xhigh \
-    --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens 122880 --concurrency $B \
+    --url http://127.0.0.1:$port --plain --model inkling-2-mini --label $tag --tasks $TASK --thinking --reasoning-effort xhigh \
+    --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens $MAXTOK --concurrency $B \
     --engine "sglang $rev gb200 $spec tp1 moe=$moe batch=$B" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
   echo "[$(date -Is)] gpu $g: $tag rc=$? $(tail -1 $LOGS/eval_${tag}_${SLURM_JOB_ID}.log | cut -c1-80)"
   python3 - "$log" "$drafter" "$moe" "$B" "$seed" "$SLURM_JOB_ID" >> $OUT/accept.tsv <<'EOF'
