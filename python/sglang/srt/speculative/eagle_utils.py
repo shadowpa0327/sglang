@@ -13,6 +13,7 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.srt.speculative import dflash_relaxed  # research patch: relaxed MTP chains
 from sglang.kernels.ops.speculative.spec_tree import (
     TreeMaskMode,
     build_tree_kernel_efficient_func,
@@ -1046,6 +1047,11 @@ def _tree_accept(
             else sharded_predict
         )
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
+        # Research patch: relaxed acceptance (DFlash's K:M rule) on MTP / EAGLE chains, greedy rows. It rewrites
+        # target_predict, which the fused chain accept and the tree accept both read.
+        relax_rules = dflash_relaxed.request_rules(batch.reqs) if verify_input.tree_topk == 1 else None
+        if relax_rules is not None:
+            dflash_relaxed.apply_relaxed(target_predict, candidates, next_token_logits, relax_rules)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
@@ -1214,6 +1220,17 @@ def _tree_accept(
             candidates=candidates,
             device=device,
         )
+        # Research patch: relaxed acceptance (DFlash's K:M rule) on MTP / EAGLE chains, sampled rows.
+        relax_rules = (
+            dflash_relaxed.request_rules(batch.reqs)
+            if verify_input.tree_topk == 1 and not use_rejection_sampling
+            else None
+        )
+        if relax_rules is not None:
+            dflash_relaxed.relax_chain_coins(relax_rules, candidates, target_probs, coins, batch.reqs)
+            counts = dflash_relaxed.chain_counts()
+            if counts["steps"] % 20000 < bs:
+                logger.info(f"MTP relaxed acceptance: {counts}")
         sampling_fn(
             predicts=predict,  # mutable
             accept_index=accept_index,  # mutable

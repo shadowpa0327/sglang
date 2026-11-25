@@ -119,6 +119,7 @@ def _accept_sampling_core(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
+    relaxed_out: Optional[dict] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -200,6 +201,14 @@ def _accept_sampling_core(
         (bs, uniform_width), dtype=torch.float32, device=device
     )
     uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+    if relaxed_out is not None and not _is_npu:
+        # Research patch (dflash_relaxed): a plausible draft (target top-k within
+        # margin of the filtered law) is accepted by forcing its coin to 0.
+        from sglang.srt.speculative import dflash_relaxed
+
+        dflash_relaxed.force_plausible_coins(
+            relaxed_out, candidates, target_probs, draft_probs, uniform_samples, gamma
+        )
     sampling_fn = chain_speculative_sampling_triton
     if block_verification:
         # Startup validation rejects NPU, whose sampler has no block mode.
@@ -241,10 +250,12 @@ def accept_sampling(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     block_verification: bool = False,
+    relaxed_out: Optional[dict] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+        relaxed_out=relaxed_out,
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,

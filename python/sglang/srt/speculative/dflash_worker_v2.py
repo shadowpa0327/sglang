@@ -69,6 +69,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, adjusts_logits
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import dflash_relaxed
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_draft_l2_prefetch import (
@@ -696,6 +697,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._maybe_merge_trained_mask_embedding()
         self._cache_full_embed_weight()
+        self._relaxed_stats = dflash_relaxed.RelaxedStats(
+            enabled=get_parallel().tp_rank == 0
+        )
+        self._relaxed_gate = dflash_relaxed.HarmGate(
+            getattr(self.model_runner.server_args, "tokenizer_path", None)
+            or self.model_runner.server_args.model_path
+        )
         if get_parallel().tp_rank == 0:
             logger.info(
                 "Initialized DFLASH draft runner. attention_backend=%s, model=%s, block_size=%s, draft_window_size=%s, compact_cache=%s",
@@ -1932,6 +1940,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_info,
         draft_input,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        relaxed_out=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Scatter the selector's sparse q into a dense one for DSpark's kernel."""
         bs, block = candidates.shape
@@ -1958,6 +1967,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
+                relaxed_out=relaxed_out,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a
@@ -2812,15 +2822,29 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        reqs=None,
     ):
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
         new_seq_lens = None
         cap_trim_lens = None
+        relaxed_info = None
+        predict_given = target_predict is not None  # vocab-sharded verify resolved the argmax: no full logits here
         # A resolved argmax (vocab-sharded verify) means the accept is greedy.
         if target_predict is None and self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
+            # Research patch: relaxed acceptance for sampled requests.
+            rules = (
+                dflash_relaxed.request_rules(reqs)
+                if reqs is not None and len(reqs) == bs
+                else None
+            )
+            relaxed_out = (
+                {"rules": rules, "gate": self._relaxed_gate, "reqs": reqs}
+                if rules is not None
+                else None
+            )
             accept_len, bonus, cap_trim_lens = self._selector_sampling_accept(
                 candidates=candidates,
                 next_token_logits=next_token_logits,
@@ -2829,7 +2853,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 draft_input=draft_input,
                 cutoff_verify_lens=cutoff_verify_lens,
+                relaxed_out=relaxed_out,
             )
+            if relaxed_out is not None and "exact" in relaxed_out:
+                relaxed_info = (
+                    rules,
+                    relaxed_out["exact"],
+                    relaxed_out["relaxed"],
+                    relaxed_out["argmax"],
+                )
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
@@ -2854,6 +2886,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
+            # Research patch: relaxed (top-k within margin) greedy verification (full logits only).
+            rules = (
+                dflash_relaxed.request_rules(reqs)
+                if reqs is not None and len(reqs) == bs and not predict_given
+                else None
+            )
+            if rules is not None:
+                argmax_before = target_predict[:, :-1].clone()
+                exact, relaxed = dflash_relaxed.apply_relaxed(
+                    target_predict, candidates, next_token_logits, rules,
+                    gate=self._relaxed_gate, reqs=reqs,
+                )
+                relaxed_info = (rules, exact, relaxed, argmax_before)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
                 accept_len, bonus, cap_trim_lens = AcceptGreedy.execute(
@@ -2902,6 +2947,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     target_predict=target_predict,
                 )
                 out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+        if relaxed_info is not None:
+            rules, exact, relaxed, argmax_before = relaxed_info
+            if dflash_relaxed.gates_active(rules):
+                self._relaxed_gate.commit(reqs, rules, candidates, accept_len)
+            self._relaxed_stats.record(
+                reqs, rules, exact, relaxed, accept_len, argmax_before, candidates[:, 1:]
+            )
         if SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if the Triton accept wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
@@ -3666,6 +3718,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            reqs=batch.reqs,
         )
         verify.commit(
             batch,
