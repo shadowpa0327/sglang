@@ -1375,9 +1375,9 @@ class ModelRunner:
         experts = env("SGLANG_SHARAR_W3") if env("SGLANG_SHARAR_W3_EXPERTS") == "1" else None
         sharing = tuple(int(v) for v in env("SGLANG_SHARAR_MOE").split(":")) if env("SGLANG_SHARAR_MOE") else None
         if experts or sharing:
-            info["moe"] = sharar_w3.attach_moe(self.model, experts, sharing, self.tp_size, self.tp_rank)
+            info["moe"] = sharar_w3.attach_moe(self.model, experts, sharing, get_parallel().tp_size, get_parallel().tp_rank)
         if env("SGLANG_SHARAR_CAPTURE"):
-            info["capture"] = sharar_w3.attach_capture(self.model, arch, env("SGLANG_SHARAR_CAPTURE"), self.tp_rank)
+            info["capture"] = sharar_w3.attach_capture(self.model, arch, env("SGLANG_SHARAR_CAPTURE"), get_parallel().tp_rank)
         forward = self.model.forward
 
         @functools.wraps(forward)  # keeps the signature the runner inspects (pp_proxy_tensors)
@@ -1389,7 +1389,7 @@ class ModelRunner:
             return out
 
         self.model.forward = forward_with_mode
-        if self.tp_rank == 0:
+        if get_parallel().tp_rank == 0:
             logger.info(f"sharar W3 attached: {info}")
 
     def load_model(self):
@@ -1463,7 +1463,7 @@ class ModelRunner:
         if not self.is_draft_worker:
             get_offloader().post_init()
             # Research port: sharar's calibrated 3-bit decode copies (SGLANG_SHARAR_W3), before graph capture.
-            if os.environ.get("SGLANG_SHARAR_DUMP_MODULES") and self.tp_rank == 0:
+            if os.environ.get("SGLANG_SHARAR_DUMP_MODULES") and get_parallel().tp_rank == 0:
                 with open(os.environ["SGLANG_SHARAR_DUMP_MODULES"], "w") as f:
                     for n, m in self.model.named_modules():
                         w = getattr(m, "weight", None)
