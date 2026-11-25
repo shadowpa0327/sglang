@@ -1384,7 +1384,12 @@ class ModelRunner:
         def forward_with_mode(*args, **kwargs):
             batch = kwargs.get("forward_batch", args[2] if len(args) > 2 else None)
             sharar_w3.set_mode(batch)
-            out = forward(*args, **kwargs)
+            try:
+                out = forward(*args, **kwargs)
+            finally:
+                # nothing outside a wrapped target forward may see a decode / verify mode: the prefill CUDA graph's
+                # capture calls the layer model directly, and a stale mode would bake expert sharing into it
+                sharar_w3.set_mode(None)
             sharar_w3.capture_poll()
             return out
 
