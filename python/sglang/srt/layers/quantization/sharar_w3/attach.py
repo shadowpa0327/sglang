@@ -43,6 +43,25 @@ _DUMP_DIR = os.environ.get("SGLANG_SHARAR_MOE_DUMP")
 _DUMP_EVERY = int(os.environ.get("SGLANG_SHARAR_MOE_DUMP_EVERY", "50"))
 _DUMP = {"fwd": 0, "call": 0, "buf": [], "chunk": 0, "bias": {}, "on": False}
 
+# measurement (SGLANG_SHARAR_MOE_STATS=1): every sharing gate call adds, on the GPU (so CUDA-graph replays count too), the
+# distinct experts it used, the distinct experts its rows' own top k would have used, its rows, and the rows' mean routing
+# weight kept; a thread logs the running totals every minute ("sharar MoE stats")
+_STATS = os.environ.get("SGLANG_SHARAR_MOE_STATS") == "1"
+_STATS_GATES: list = []
+
+
+def _stats_logger() -> None:
+    import time
+    while True:
+        time.sleep(60)
+        try:
+            t = sum(gt._stats for gt in _STATS_GATES).tolist()
+        except Exception as e:  # never take the server down for a measurement
+            logger.info("sharar MoE stats: unavailable (%s)", e); continue
+        if t[0]:
+            logger.info("sharar MoE stats: %d calls, experts a call used %.1f (without sharing %.1f), rows a call %.1f, "
+                        "routing weight kept a token %.3f", t[0], t[1] / t[0], t[2] / t[0], t[3] / t[0], t[4] / t[0])
+
 
 def _dump_flush() -> None:
     if _DUMP["buf"]:
@@ -452,6 +471,12 @@ class BudgetSigmoidGate(torch.nn.Module):
         self.rule = os.environ.get("SGLANG_SHARAR_MOE_RULE", "keep")  # "flashnext": sharar's Flash-Next floor
         if self.rule not in ("keep", "flashnext"):
             raise ValueError(f"SGLANG_SHARAR_MOE_RULE must be keep or flashnext, got {self.rule!r}")
+        if _STATS:  # allocated here, outside any graph capture, so replays add into it
+            self._stats = torch.zeros(5, dtype=torch.float64, device=base.weight.device)
+            _STATS_GATES.append(self)
+            if len(_STATS_GATES) == 1:
+                import threading
+                threading.Thread(target=_stats_logger, daemon=True).start()
 
     def forward(self, x):
         if not _ACTIVE or _SLOTS is None or x.shape[0] == 0:
@@ -477,7 +502,24 @@ class BudgetSigmoidGate(torch.nn.Module):
             _DUMP["call"] += 1
         ids, w = route_budget_sigmoid(logits, g.bias, g.topk, self.keep, self.budget, slots, steps,
                                       per_request=self.per_request, repeat=True, rule=self.rule)
+        if _STATS:
+            self._stats += _sharing_stats(logits, g.bias, g.topk, ids, w)
         return (w * g.route_scale * g._one).contiguous(), ids
+
+
+def _sharing_stats(logits, bias, k: int, ids, w) -> torch.Tensor:
+    """[1, distinct experts used, distinct experts the rows' own top k use, rows, rows' mean routing weight kept]: device
+    ops at static shapes only (graph-capturable, no host sync)."""
+    r, e = logits.shape
+    dev = logits.device
+    s = torch.sigmoid(logits.float())
+    top = torch.topk(s + bias.float() if bias is not None else s, k, dim=1).indices
+    kept = torch.zeros(r, e + 1, dtype=torch.bool, device=dev).scatter_(1, torch.where(w > 0, ids.long(), e), True)[:, :e]
+    unshared = torch.zeros(e, dtype=torch.bool, device=dev).scatter_(0, top.reshape(-1), True)
+    wt = s.gather(1, top)
+    wt = wt / wt.sum(1, keepdim=True)
+    return torch.stack([torch.ones((), dtype=torch.float64, device=dev), kept.any(0).sum().double(), unshared.sum().double(),
+                        torch.full((), r, dtype=torch.float64, device=dev), (wt * kept.gather(1, top)).sum(1).mean().double()])
 
 
 class BudgetTopK:
