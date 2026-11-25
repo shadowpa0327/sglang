@@ -37,6 +37,19 @@ def w3_active() -> bool:
 
 _SLOTS = None  # the forward's request slots (req_pool_indices; 0 is the dummy slot graph padding uses)
 
+# measurement (SGLANG_SHARAR_MOE_DUMP=dir, eager runs only): every SGLANG_SHARAR_MOE_DUMP_EVERY-th decode / verify
+# forward, the router logits of each sharing gate call and the requests' lengths, for replaying sharing settings offline
+_DUMP_DIR = os.environ.get("SGLANG_SHARAR_MOE_DUMP")
+_DUMP_EVERY = int(os.environ.get("SGLANG_SHARAR_MOE_DUMP_EVERY", "50"))
+_DUMP = {"fwd": 0, "call": 0, "buf": [], "chunk": 0, "bias": {}, "on": False}
+
+
+def _dump_flush() -> None:
+    if _DUMP["buf"]:
+        Path(_DUMP_DIR).mkdir(parents=True, exist_ok=True)
+        torch.save({"calls": _DUMP["buf"], "bias": _DUMP["bias"]}, f"{_DUMP_DIR}/dump_{os.getpid()}_{_DUMP['chunk']:05d}.pt")
+        _DUMP["buf"], _DUMP["chunk"] = [], _DUMP["chunk"] + 1
+
 
 def set_mode(forward_batch) -> None:
     """Called at the top of the target model's forward: decode and target-verify forwards read the 3-bit copies
@@ -45,6 +58,15 @@ def set_mode(forward_batch) -> None:
     mode = getattr(forward_batch, "forward_mode", None)
     _ACTIVE = mode is not None and (mode.is_decode() or mode.is_target_verify())
     _SLOTS = getattr(forward_batch, "req_pool_indices", None) if _ACTIVE else None
+    if _DUMP_DIR and _ACTIVE and not torch.cuda.is_current_stream_capturing():
+        _DUMP["fwd"] += 1
+        _DUMP["call"] = 0
+        _DUMP["on"] = _DUMP["fwd"] % _DUMP_EVERY == 0
+        if _DUMP["on"]:
+            seq = getattr(forward_batch, "seq_lens", None)
+            _DUMP["buf"].append({"fwd": _DUMP["fwd"], "seq_lens": None if seq is None else seq.cpu()})
+            if sum(1 for c in _DUMP["buf"] if "seq_lens" in c) >= 5:
+                _dump_flush()
 
 
 class Checkpoint:
@@ -400,9 +422,9 @@ class BudgetSigmoidGate(torch.nn.Module):
     logsigmoid-renormalized top-k weights times route_scale and the global scale): in decode and verify forwards the
     call's experts come from `route_budget_sigmoid` (the same rule as Nemotron's); other forwards use the gate as is."""
 
-    def __init__(self, base, keep: int, per_request: int, budget: int):
+    def __init__(self, base, keep: int, per_request: int, budget: int, name: str = ""):
         super().__init__()
-        self.base, self.keep, self.per_request, self.budget = base, keep, per_request, budget
+        self.base, self.keep, self.per_request, self.budget, self.name = base, keep, per_request, budget, name
 
     def forward(self, x):
         if not _ACTIVE or _SLOTS is None or x.shape[0] == 0:
@@ -421,6 +443,11 @@ class BudgetSigmoidGate(torch.nn.Module):
         else:
             partials = linear(x, g.weight, out_dtype=torch.float32)[None]
         logits, _ = route_topk(partials, g.bias, g.topk)  # the router logits, summed as the gate sums them
+        if _DUMP_DIR and _DUMP["on"] and not torch.cuda.is_current_stream_capturing():
+            _DUMP["bias"].setdefault(self.name, None if g.bias is None else g.bias.detach().float().cpu())
+            _DUMP["buf"].append({"fwd": _DUMP["fwd"], "call": _DUMP["call"], "layer": self.name, "rows": rows,
+                                 "steps": steps, "logits": logits.detach().half().cpu()})
+            _DUMP["call"] += 1
         ids, w = route_budget_sigmoid(logits, g.bias, g.topk, self.keep, self.budget, slots, steps,
                                       per_request=self.per_request, repeat=True)
         return (w * g.route_scale * g._one).contiguous(), ids
@@ -541,7 +568,7 @@ def attach_moe(model, directory: str | None, sharing: tuple[int, int, int] | Non
             if ckpt is not None:
                 raise ValueError("3-bit routed experts are not ported for Inkling-2")
             keep, per_request, budget = sharing
-            block.gate = BudgetSigmoidGate(block.gate, keep, per_request, budget)
+            block.gate = BudgetSigmoidGate(block.gate, keep, per_request, budget, name)
             blocks += 1
             continue
         if "mtp" in name or not (hasattr(block, "topk") and hasattr(block, "experts")):
