@@ -1391,6 +1391,7 @@ class ModelRunner:
                 # capture calls the layer model directly, and a stale mode would bake expert sharing into it
                 sharar_w3.set_mode(None)
             sharar_w3.capture_poll()
+            sharar_w3.stats_poll()
             return out
 
         self.model.forward = forward_with_mode

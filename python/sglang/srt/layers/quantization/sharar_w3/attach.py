@@ -45,22 +45,23 @@ _DUMP = {"fwd": 0, "call": 0, "buf": [], "chunk": 0, "bias": {}, "on": False}
 
 # measurement (SGLANG_SHARAR_MOE_STATS=1): every sharing gate call adds, on the GPU (so CUDA-graph replays count too), the
 # distinct experts it used, the distinct experts its rows' own top k would have used, its rows, and the rows' mean routing
-# weight kept; a thread logs the running totals every minute ("sharar MoE stats")
+# weight kept; `stats_poll` logs the running totals at most once a minute ("sharar MoE stats")
 _STATS = os.environ.get("SGLANG_SHARAR_MOE_STATS") == "1"
 _STATS_GATES: list = []
+_STATS_LAST = [0.0]
 
 
-def _stats_logger() -> None:
+def stats_poll() -> None:
+    """Called after each wrapped target forward, on the main thread: reads the counters (a device sync) at most once a
+    minute and never while a CUDA graph is being captured (a sync inside a capture breaks it)."""
     import time
-    while True:
-        time.sleep(60)
-        try:
-            t = sum(gt._stats for gt in _STATS_GATES).tolist()
-        except Exception as e:  # never take the server down for a measurement
-            logger.info("sharar MoE stats: unavailable (%s)", e); continue
-        if t[0]:
-            logger.info("sharar MoE stats: %d calls, experts a call used %.1f (without sharing %.1f), rows a call %.1f, "
-                        "routing weight kept a token %.3f", t[0], t[1] / t[0], t[2] / t[0], t[3] / t[0], t[4] / t[0])
+    if not _STATS or not _STATS_GATES or torch.cuda.is_current_stream_capturing() or time.time() - _STATS_LAST[0] < 60:
+        return
+    _STATS_LAST[0] = time.time()
+    t = sum(gt._stats for gt in _STATS_GATES).tolist()
+    if t[0]:
+        logger.info("sharar MoE stats: %d calls, experts a call used %.1f (without sharing %.1f), rows a call %.1f, "
+                    "routing weight kept a token %.3f", t[0], t[1] / t[0], t[2] / t[0], t[3] / t[0], t[4] / t[0])
 
 
 def _dump_flush() -> None:
@@ -474,9 +475,6 @@ class BudgetSigmoidGate(torch.nn.Module):
         if _STATS:  # allocated here, outside any graph capture, so replays add into it
             self._stats = torch.zeros(5, dtype=torch.float64, device=base.weight.device)
             _STATS_GATES.append(self)
-            if len(_STATS_GATES) == 1:
-                import threading
-                threading.Thread(target=_stats_logger, daemon=True).start()
 
     def forward(self, x):
         if not _ACTIVE or _SLOTS is None or x.shape[0] == 0:
