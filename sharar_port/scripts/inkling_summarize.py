@@ -29,13 +29,14 @@ def items(run_dir):
     return list(out.values())
 
 
-def accept_soft():  # (sweep directory, drafter, code) -> mean accept length (a later row replaces an earlier one)
-    acc = {}
+def accept_soft():  # (sweep directory, drafter, code) -> accept length, averaged over the config's servers
+    acc = defaultdict(list)
     for p in glob.glob(f"{RUNS}/sweep_soft*/accept.tsv"):
         for line in open(p):
             job, drafter, rule, code, mean, n = line.rstrip("\n").split("\t")
-            acc[(os.path.basename(os.path.dirname(p)), drafter, code)] = float(mean)
-    return acc
+            if mean != "nan":
+                acc[(os.path.basename(os.path.dirname(p)), drafter, code)].append(float(mean))
+    return {k: round(statistics.mean(v), 3) for k, v in acc.items()}
 
 
 def accept_moe():
