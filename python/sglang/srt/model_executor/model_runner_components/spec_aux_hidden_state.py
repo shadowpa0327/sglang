@@ -255,7 +255,9 @@ def _resolve_dflash_aux_hidden_state(
 
         capture_resolver = getattr(model_config.hf_text_config,
                                    "resolve_dflash_capture_layers", None)
-        if callable(capture_resolver):
+        # DSpark is in the DFlash family too, but its bundled MTP drafter keeps the default layer selection: the
+        # resolver is for explicit DFlash2 feature ids (incoai/Inkling-2-Mini-DFlash2's patch)
+        if callable(capture_resolver) and not spec_algorithm.is_dspark():
             target_layer_ids = capture_resolver(dflash_draft_config.target_layer_ids)
         else:
             target_layer_ids = dflash_draft_config.resolve_target_layer_ids(
