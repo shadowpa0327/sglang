@@ -411,8 +411,10 @@ class BudgetSigmoidGate(torch.nn.Module):
         from sglang.kernels.ops.gemm.inkling2_linear import linear, linear_k_group_partials, uses_k_groups
         g = self.base
         rows, reqs = x.shape[0], _SLOTS.numel()
-        # a verify call holds reqs x steps rows; any other split (a row subset) counts every row as real, at one step
-        steps, slots = (rows // reqs, _SLOTS) if rows % reqs == 0 else (1, None)
+        # a verify call holds reqs x steps rows (any other split: a row subset, at one step). Every row counts as real:
+        # the slot values are not read, since a CUDA graph's replay need not refresh the tensor its capture saw (graph
+        # padding rows then join the call's set, which sharar's padding-free calls never have)
+        steps, slots = (rows // reqs if rows % reqs == 0 else 1), None
         _note(f"expert sharing in decode/verify (rows {rows}, steps {steps})")
         if uses_k_groups(x, g.weight):
             partials = linear_k_group_partials(x.contiguous(), g.weight)
