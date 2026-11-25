@@ -79,16 +79,35 @@ for d in sorted(glob.glob(f"{RUNS}/sweep_moe/ik-*-b*-g120k-s[0-9]")):
                      per_request=int(per), budget=int(budget), batch=int(b), seed=int(seed), dir=d,
                      accept_len=ma.get((drafter, moe, b, seed), "")))
 
+LOGS = os.path.expanduser("~/sglang/sharar_port/logs")
+
+
+def sharing_valid(tag):
+    """A sharing run's own server log: no expert sharing inside the prefill CUDA-graph capture (fixed 9f5d962) and a
+    decode graph at every batch size up to its batch (no padded rows). '' when the log is missing."""
+    logs = sorted(glob.glob(f"{LOGS}/inkling_moe_server_{tag}_*.log"), key=os.path.getmtime)
+    if not logs:
+        return ""
+    text = open(logs[-1], errors="ignore").read().replace("\r", "\n")
+    a, b = text.find("Capture target prefill CUDA graph begin"), text.find("Capture target prefill CUDA graph end")
+    leak = a >= 0 and "expert sharing in decode/verify" in text[a:b if b > a else len(text)]
+    sizes = len(set(re.findall(r"Capturing batches \(bs=(\d+)", text)))
+    batch = int(re.search(r"-b(\d+)-", tag).group(1))
+    return (not leak) and sizes >= batch
+
+
 for r in runs:
     it = items(r["dir"])
     toks = [x.get("completion_tokens") or 0 for x in it]
     r.update(model="Inkling-2-Mini", items=len(it), complete=len(it) == N_ITEMS, correct=sum(bool(x.get("correct")) for x in it),
              accuracy=round(100 * sum(bool(x.get("correct")) for x in it) / len(it), 2) if it else "",
              capped=sum(bool(x.get("capped")) for x in it), median_tokens=int(statistics.median(toks)) if toks else "",
+             unparsed=sum(1 for x in it if not x.get("capped") and not x.get("pred")),  # answer regex found no letter
+             valid=sharing_valid(os.path.basename(r["dir"])) if r["sweep"] == "expert sharing" else True,
              mean_tokens=int(statistics.mean(toks)) if toks else "")
 
 cols = ["model", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",
-        "complete", "correct", "accuracy", "capped", "median_tokens", "mean_tokens", "accept_len", "dir"]
+        "complete", "valid", "correct", "accuracy", "capped", "unparsed", "median_tokens", "mean_tokens", "accept_len", "dir"]
 with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=cols); w.writeheader(); w.writerows({k: r.get(k, "") for k in cols} for r in runs)
 
@@ -108,7 +127,7 @@ for row in csv.DictReader(open(p)) if os.path.exists(p) else []:
     replay[(row["dump"], row["moe"])] = row
 summary = []
 for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]), kv[0][3])):
-    done = [r for r in rs if r["complete"]]
+    done = [r for r in rs if r["complete"] and r["valid"] is not False]
     accs = [r["accuracy"] for r in done]
     ex = statistics.mean(exact[drafter]) if exact.get(drafter) else None
     est = replay.get((f"{drafter.lower()}_b{b}", setting), {}) if sweep == "expert sharing" else {}
@@ -122,7 +141,8 @@ for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (k
         acc_mean=round(statistics.mean(accs), 2) if accs else "", acc_std=round(statistics.stdev(accs), 2) if len(accs) > 1 else "",
         acc_by_seed=" / ".join(f"{r['accuracy']}" for r in sorted(done, key=lambda r: r["seed"])),
         delta_vs_exact_pts=round(statistics.mean(accs) - ex, 2) if accs and ex is not None and setting != "exact" else "",
-        capped_total=sum(r["capped"] for r in done), mean_tokens=int(statistics.mean(r["mean_tokens"] for r in done)) if done else "",
+        capped_total=sum(r["capped"] for r in done), unparsed_total=sum(r["unparsed"] for r in done),
+        invalid_runs=sum(1 for r in rs if r["valid"] is False), mean_tokens=int(statistics.mean(r["mean_tokens"] for r in done)) if done else "",
         accept_len=round(statistics.mean(al), 3) if al else "",
         est_speedup_bw_bound=est.get("est_step_speedup_bw_bound", ""), experts_per_call=est.get("experts_per_call", ""),
         experts_per_call_noshare=est.get("experts_per_call_noshare", ""), weight_kept_per_token=est.get("weight_kept_per_token", "")))
