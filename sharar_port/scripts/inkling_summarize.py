@@ -94,19 +94,52 @@ for d in sorted(x for sd in sweep_dirs("moe") for x in glob.glob(f"{sd}/ik-*-b*-
 LOGS = os.path.expanduser("~/sglang/sharar_port/logs")
 
 
-def sharing_valid(tag):
+def sharing_valid(tag, batch=16):
     """A sharing run's own server log: no expert sharing inside the prefill CUDA-graph capture (fixed 9f5d962) and a
     decode graph at every batch size up to its batch (no padded rows). '' when the log is missing."""
-    logs = sorted(glob.glob(f"{LOGS}/inkling_moe_server_{tag}_*.log"), key=os.path.getmtime)
+    logs = sorted(glob.glob(f"{LOGS}/inkling_moe_server_{tag}_*.log") + glob.glob(f"{LOGS}/inkling_combo_server_{tag}_*.log"),
+                  key=os.path.getmtime)
     if not logs:
         return ""
     text = open(logs[-1], errors="ignore").read().replace("\r", "\n")
     a, b = text.find("Capture target prefill CUDA graph begin"), text.find("Capture target prefill CUDA graph end")
     leak = a >= 0 and "expert sharing in decode/verify" in text[a:b if b > a else len(text)]
     sizes = len(set(re.findall(r"Capturing batches \(bs=(\d+)", text)))
-    batch = int(re.search(r"-b(\d+)-", tag).group(1))
     return (not leak) and sizes >= batch
 
+
+# relaxed verification and expert sharing alone and together (inkling_combo_sweep.sbatch), one seed a server at 16 live
+def accept_combo():
+    acc = {}
+    for p in [f"{d}/accept.tsv" for d in sweep_dirs("combo") if os.path.exists(f"{d}/accept.tsv")]:
+        for line in open(p):
+            job, drafter, relax, moe, seed, mean, n = line.rstrip("\n").split("\t")
+            if mean != "nan":
+                acc[(drafter, relax, moe, seed)] = float(mean)
+    return acc
+
+
+def relax_of(code):  # the RELAX string of a relax code
+    if code == "exact":
+        return "exact"
+    m = re.fullmatch(r"u([0-9.]+)", code)
+    if m:
+        return f"1000000:inf:{m.group(1)}"
+    m = re.fullmatch(r"k(\d+)m([0-9.]+)s([0-9.]+)", code)
+    return f"{m.group(1)}:{m.group(2)}:{m.group(3)}"
+
+
+ca = accept_combo()
+for d in sorted(x for sd in sweep_dirs("combo") for x in glob.glob(f"{sd}/ik-*-g*k-s[0-9]")):
+    m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|k\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
+                     os.path.basename(d))
+    drafter, rcode, mcode, keep, per, budget, _, cap_k, seed = m.groups()
+    rule, gate, s_ = soft_rule(rcode)
+    moe = f"{keep}:{per}:{budget}" if keep else "none"
+    setting = rcode if mcode == "noshare" else ("" if rcode == "exact" else rcode + "+") + f"moe{moe}"
+    runs.append(dict(sweep="combo", drafter=DRAFTER[drafter], setting=setting, rule=rule, gate=gate, s=s_,
+                     keep=int(keep) if keep else "", per_request=int(per) if per else "", budget=int(budget) if budget else "",
+                     batch=16, cap_k=int(cap_k), seed=int(seed), dir=d, accept_len=ca.get((drafter, relax_of(rcode), moe, seed), "")))
 
 for r in runs:
     it = items(r["dir"])
@@ -118,7 +151,8 @@ for r in runs:
              capped=sum(bool(x.get("capped")) for x in it), median_tokens=int(statistics.median(toks)) if toks else "",
              unparsed=sum(1 for x in it if not x.get("capped") and not x.get("pred")),  # answer regex found no letter
              mean_reasoning_tokens=int(statistics.mean(x.get("reasoning_tokens") or 0 for x in it)) if it else "",
-             valid=sharing_valid(os.path.basename(r["dir"])) if r["sweep"] == "expert sharing" else True,
+             valid=(sharing_valid(os.path.basename(r["dir"]), r["batch"]) if r["sweep"] == "expert sharing" or (r["sweep"] == "combo" and r["keep"] != "")
+                    else True),
              mean_tokens=int(statistics.mean(toks)) if toks else "")
 
 cols = ["model", "task", "cap_k", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",

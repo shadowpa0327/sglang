@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Inkling-2-Mini relaxed verification and expert sharing, alone and together: one GB200 node, a shared queue of units the
+# four GPUs take in turn (each unit: one TP1 server at 16 live requests, one seed). All arms run this worktree
+# (sglang-inkling-moe: the sharing fixes, the relaxed acceptance, the DFlash2 patch), so they differ only in their settings.
+# Unit: <drafter>/<relax>/<moe>/<seed>; drafter dspark or dflash2; relax exact or K:M:s (sampled requests only: forced
+# acceptance is greedy-only); moe none or keep:per_request:budget. Sampling as Thinking Machines evaluates Inkling:
+# T 1.0 only, reasoning effort 0.99.
+# Runs: runs_inkling/sweep_combo_<task>/ik-<drafter>-<relax code>-<moe code>-<task>-g<cap>k-s<seed>; acceptance per run:
+# sweep_combo_<task>/accept.tsv.
+# Usage: TASK=lcb_v6_2408_2505 MAXTOK=262144 CTX=270336 sbatch inkling_combo_sweep.sbatch dspark/3:2.0:0.5/4:12:48/0 ...
+#SBATCH -J ik-combo
+#SBATCH -p beta
+#SBATCH --qos=priority
+#SBATCH -N 1
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=144
+#SBATCH -t 1-00:00:00
+#SBATCH --no-requeue
+#SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/inkling_combo_%j.out
+S=/ddn/scratch/cornell/cchang
+WT=$S/sglang-inkling-moe
+LOGS=$HOME/sglang/sharar_port/logs
+DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
+TASK=${TASK:-lcb_v6_2408_2505}
+MAXTOK=${MAXTOK:-262144}; CAPK=$((MAXTOK / 1024)); export CTX=${CTX:-270336}  # the servers read CTX
+[ $CTX -ge $((MAXTOK + 8192)) ] || { echo "context $CTX too small for max_tokens $MAXTOK plus a prompt"; exit 1; }
+OUT=$S/sharar_port/runs_inkling/sweep_combo_$TASK; mkdir -p $OUT
+Q=$LOGS/inkling_combo_queue_${SLURM_JOB_ID}; printf '%s\n' "$@" > $Q
+echo "[$(date -Is)] $(hostname) task $TASK max_tokens $MAXTOK context $CTX: ${#@} units: $*"
+nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
+
+relax_code() {  # exact | u<s> (ungated) | k<K>m<M>s<s> (gated)
+  [ "$1" = exact ] && { echo exact; return; }
+  local k m s; IFS=: read -r k m s <<< "$1"
+  [ "$k" = 1000000 ] && [ "$m" = inf ] && echo u$s || echo k${k}m${m}s$s
+}
+
+run_unit() {  # run_unit <gpu> <drafter/relax/moe/seed>
+  local g=$1 drafter relax moe seed spec extra pid log tag rev port=$((31400 + $1))
+  IFS=/ read -r drafter relax moe seed <<< "$2"
+  case $drafter in
+    dspark) spec=DSPARK; extra="" ;;
+    dflash2) spec=DFLASH; extra="--speculative-draft-model-path $DRAFT --speculative-num-draft-tokens 8 --speculative-draft-attention-backend fa4" ;;
+    *) echo "[gpu $g] unknown drafter in $2"; return 1 ;;
+  esac
+  case $relax in exact|*:*:*) ;; *) echo "[gpu $g] $2: relax must be exact or K:M:s"; return 1 ;; esac
+  case $moe in none|*:*:*) ;; *) echo "[gpu $g] $2: moe must be none or keep:per_request:budget"; return 1 ;; esac
+  tag=ik-$drafter-$(relax_code $relax)-$([ $moe = none ] && echo noshare || echo m${moe//:/_})-$TASK-g${CAPK}k-s$seed
+  log=$LOGS/inkling_combo_server_${tag}_${SLURM_JOB_ID}.log
+  rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
+  echo "[$(date -Is)] gpu $g: $tag ($rev)"
+  (unset RELAX MOE; export WT SPEC=$spec MAXRUN=16
+   [ $relax != exact ] && export RELAX=$relax; [ $moe != none ] && export MOE=$moe
+   exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra) > $log 2>&1 &
+  pid=$!
+  until [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/health)" = 200 ]; do
+    kill -0 $pid 2>/dev/null || { echo "[gpu $g] $tag: server died: $(grep -v server_args $log | grep -m1 -E 'Error|error:' | cut -c1-200)"; return 1; }
+    sleep 15; done
+  echo "[$(date -Is)] gpu $g: $tag ready: $(grep -m1 '^inkling_serve:' $log | grep -oE 'SGLANG_SHARAR_MOE=[^ ]+ RELAXED=[^ ]+')"
+  (cd $S/sharar-eval && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run \
+    --url http://127.0.0.1:$port --plain --model inkling-2-mini --label $tag --tasks $TASK --thinking --reasoning-effort xhigh \
+    --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens $MAXTOK --concurrency 16 \
+    --engine "sglang $rev gb200 $spec tp1 relax=$relax moe=$moe batch=16" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
+  echo "[$(date -Is)] gpu $g: $tag rc=$? $(tail -1 $LOGS/eval_${tag}_${SLURM_JOB_ID}.log | cut -c1-80)"
+  python3 - "$log" "$drafter" "$relax" "$moe" "$seed" "$SLURM_JOB_ID" >> $OUT/accept.tsv <<'EOF'
+import re, statistics, sys
+log, drafter, relax, moe, seed, job = sys.argv[1:]
+v = [float(x) for x in re.findall(r"accept len: ([0-9.]+)", open(log, errors="ignore").read())]
+print("\t".join([job, drafter, relax, moe, seed, f"{statistics.mean(v):.3f}" if v else "nan", str(len(v))]))
+EOF
+  kill -TERM -- -$pid 2>/dev/null; wait $pid 2>/dev/null
+}
+
+worker() {  # worker <gpu>: take units off the node's queue until it is empty
+  local unit
+  while unit=$(flock $Q.lock bash -c "head -1 $Q; sed -i 1d $Q") && [ -n "$unit" ]; do run_unit $1 "$unit"; done
+}
+for g in 0 1 2 3; do worker $g & done
+wait
+echo "[$(date -Is)] done"
