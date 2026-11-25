@@ -166,6 +166,9 @@ groups = defaultdict(list)
 for r in runs:
     groups[(r["task"], r["cap_k"], r["sweep"], r["drafter"], r["setting"], r["batch"])].append(r)
 exact, exact_len = {}, {}
+# a combined-sweep arm is compared with that sweep's own exact arm (same build, run alongside); every other sweep keeps
+# the exact runs outside it
+ref_group = lambda sweep: "combo" if sweep == "combo" else "other"
 
 
 def per_question_tokens(rs):  # question id -> mean completion tokens over the given runs
@@ -180,8 +183,8 @@ for (task, cap_k, sweep, drafter, setting, b), rs in groups.items():
     if setting == "exact":
         done = [r for r in rs if r["complete"]]
         if done:
-            exact.setdefault((task, cap_k, drafter), []).extend(r["accuracy"] for r in done)
-            exact_len.setdefault((task, cap_k, drafter), []).extend(done)
+            exact.setdefault((task, cap_k, drafter, ref_group(sweep)), []).extend(r["accuracy"] for r in done)
+            exact_len.setdefault((task, cap_k, drafter, ref_group(sweep)), []).extend(done)
 replay = {}
 p = f"{OUT}/moe_replay.csv"
 for row in csv.DictReader(open(p)) if os.path.exists(p) else []:
@@ -190,14 +193,15 @@ summary = []
 for (task, cap_k, sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3], str(kv[0][4]), kv[0][5])):
     done = [r for r in rs if r["complete"] and r["valid"] is not False]
     accs = [r["accuracy"] for r in done]
-    ex = statistics.mean(exact[(task, cap_k, drafter)]) if exact.get((task, cap_k, drafter)) else None
+    ref = (task, cap_k, drafter, ref_group(sweep))
+    ex = statistics.mean(exact[ref]) if exact.get(ref) else None
     est = replay.get((f"{drafter.lower()}_b{b}", setting), {}) if sweep == "expert sharing" else {}
     al = [float(r["accept_len"]) for r in rs if r["accept_len"] != ""]
     first = rs[0]
     # output-length growth against the same drafter's exact runs: mean tokens, and the median over questions of each
     # question's mean length (over seeds) relative to its exact mean length
     tok = [x.get("completion_tokens") or 0 for r in done for x in r["_items"]]
-    ex_runs = exact_len.get((task, cap_k, drafter), [])
+    ex_runs = exact_len.get(ref, [])
     ex_tok = [x.get("completion_tokens") or 0 for r in ex_runs for x in r["_items"]]
     growth = round(100 * (statistics.mean(tok) / statistics.mean(ex_tok) - 1), 1) if tok and ex_tok and setting != "exact" else ""
     pq, pe = per_question_tokens(done), per_question_tokens(ex_runs)
