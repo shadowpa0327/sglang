@@ -35,6 +35,8 @@ $ENV/bin/python -c "import torch, sglang, importlib.metadata as m; print('torch'
 # the pip CUDA toolkit for JIT builds (as env_gb200.sh does for the old env)
 export CUDA_HOME=$ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$ENV/bin:$ENV/lib/python3.12/site-packages/nvidia/cu13/bin:$PATH  # $ENV/bin: ninja for the JIT kernels
 [ -d $CUDA_HOME/lib ] && [ ! -e $CUDA_HOME/lib64 ] && ln -sfn lib $CUDA_HOME/lib64
+# the JIT kernels link -lcudart; the pip CUDA runtime ships only libcudart.so.13
+[ -e $CUDA_HOME/lib/libcudart.so ] || ln -s libcudart.so.13 $CUDA_HOME/lib/libcudart.so
 
 echo "[$(date -Is)] checkpoint: $MODEL"
 CKPT=$(HF_HUB_OFFLINE=0 $ENV/bin/python -c "from huggingface_hub import snapshot_download; print(snapshot_download('$MODEL', max_workers=16))" 2>$LOGS/inkling_download_${SLURM_JOB_ID}.log | tail -1)
