@@ -21,6 +21,9 @@ export XDG_CACHE_HOME=$S/cache TRITON_CACHE_DIR=$S/triton_cache TORCH_EXTENSIONS
 MODEL=thinkingmachines/Inkling-2-Mini
 port=30500
 
+echo "[$(date -Is)] node $(hostname); GPUs before anything starts:"
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader
+nvidia-smi --query-compute-apps=pid,used_memory,process_name --format=csv,noheader
 echo "[$(date -Is)] env: $ENV"
 if [ ! -x $ENV/bin/python ] || ! $ENV/bin/python -c "import sglang, torch" 2>/dev/null; then
   ~/.local/bin/uv venv -q -p 3.12 $ENV || exit 1
