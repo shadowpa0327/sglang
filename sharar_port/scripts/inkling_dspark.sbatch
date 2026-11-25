@@ -33,7 +33,7 @@ if [ ! -x $ENV/bin/python ] || ! $ENV/bin/python -c "import sglang, torch" 2>/de
 fi
 $ENV/bin/python -c "import torch, sglang, importlib.metadata as m; print('torch', torch.__version__, '| sglang from', sglang.__file__, '| sglang-kernel', m.version('sglang-kernel'), '| flashinfer', m.version('flashinfer-python'))"
 # the pip CUDA toolkit for JIT builds (as env_gb200.sh does for the old env)
-export CUDA_HOME=$ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$ENV/lib/python3.12/site-packages/nvidia/cu13/bin:$PATH
+export CUDA_HOME=$ENV/lib/python3.12/site-packages/nvidia/cu13 PATH=$ENV/bin:$ENV/lib/python3.12/site-packages/nvidia/cu13/bin:$PATH  # $ENV/bin: ninja for the JIT kernels
 [ -d $CUDA_HOME/lib ] && [ ! -e $CUDA_HOME/lib64 ] && ln -sfn lib $CUDA_HOME/lib64
 
 echo "[$(date -Is)] checkpoint: $MODEL"
