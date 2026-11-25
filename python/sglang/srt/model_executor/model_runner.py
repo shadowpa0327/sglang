@@ -1366,8 +1366,8 @@ class ModelRunner:
 
         name = type(self.model).__name__
         arch = "qwen3_5" if name.startswith("Qwen3_5") else "qwen4_exp" if name.startswith("Qwen4Exp") else None
-        if arch is None:
-            raise ValueError(f"SGLANG_SHARAR_W3 / SGLANG_SHARAR_MOE: no mapping for {name}")
+        if arch is None and (os.environ.get("SGLANG_SHARAR_W3") or os.environ.get("SGLANG_SHARAR_CAPTURE")):
+            raise ValueError(f"SGLANG_SHARAR_W3 / SGLANG_SHARAR_CAPTURE: no mapping for {name}")  # sharing needs none
         env = os.environ.get
         info = {}
         if env("SGLANG_SHARAR_W3") and env("SGLANG_SHARAR_W3_TRUNK", "1") == "1":

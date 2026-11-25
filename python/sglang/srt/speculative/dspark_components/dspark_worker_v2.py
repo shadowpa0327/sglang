@@ -29,6 +29,7 @@ from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative import dflash_relaxed
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
@@ -1139,8 +1140,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
         )
 
+        # Research patch (dflash_relaxed): relaxed acceptance runs in the eager accept, never in the graph-folded ones.
+        relax_rules = (
+            dflash_relaxed.request_rules(batch.reqs) if len(batch.reqs) == bs else None
+        )
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
+            and relax_rules is None
             and proposal.folded
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
@@ -1244,6 +1250,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             not folded_accept
             and can_run_cuda_graph
             and not run_compact
+            and relax_rules is None
             and self._sampling_graph_eligible(
                 batch=batch,
                 proposal_folded=proposal.folded,
@@ -1276,6 +1283,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                relax_rules=relax_rules,
+                reqs=batch.reqs,
             )
         verify.commit(
             batch,

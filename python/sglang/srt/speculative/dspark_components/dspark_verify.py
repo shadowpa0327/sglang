@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    accept_sampling,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -49,6 +50,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     adjusts_logits,
     need_truncated_sampling,
 )
+from sglang.srt.speculative import dflash_relaxed
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
@@ -197,6 +199,8 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        relax_rules=None,
+        reqs=None,
     ) -> AcceptOuts:
         """Produce the per-request accept outcome after target verify.
 
@@ -219,6 +223,8 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            relax_rules=relax_rules,
+            reqs=reqs,
         )
         greedy_bonus = simulate_bonus_sampling_info is None and (
             sampling_info is None or sampling_info.is_all_greedy
@@ -1354,18 +1360,44 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    relax_rules=None,
+    reqs=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """relax_rules (dflash_relaxed.request_rules of reqs): the research patch's relaxed acceptance. Greedy rows take a
+    plausible draft (target top-k within the margin) as the target's argmax; sampled rows accept it with its coin
+    zeroed or scaled by e^-s (accept_soft), through the whole-vocab chain rule (not the sharded or block-wise one)."""
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     all_greedy = sampling_info is None or sampling_info.is_all_greedy
+    relaxed_predict = None
+    if relax_rules is not None and (all_greedy or sampling_info.is_any_greedy):
+        bs = candidates.shape[0]
+        relaxed_predict = sampling_argmax(target_logits).view(bs, verify_num_draft_tokens).clone()
+        dflash_relaxed.apply_relaxed(relaxed_predict, candidates, target_logits, relax_rules)
     if all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=relaxed_predict,
         )
-    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+    if relax_rules is not None:
+        sampled = accept_sampling(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_probs=_draft_probs(
+                draft_block, target_logits.shape[-1], target_logits.device
+            ),
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+            block_verification=block_verification,
+            relaxed_out={"rules": relax_rules, "gate": None, "reqs": reqs},
+        )
+    elif _accepts_on_shards(draft_block, sampling_info, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1419,6 +1451,7 @@ def accept_draft_tokens(
         target_logits=target_logits,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
+        target_predict=relaxed_predict,
     )
     sampling_len, sampling_bonus, sampling_trim = sampled
     selected = SelectMixedAccept.execute(

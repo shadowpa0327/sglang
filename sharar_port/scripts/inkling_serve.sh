@@ -2,12 +2,17 @@
 # inkling_serve.sh <gpus> <port> [extra sglang args...]: Inkling-2-Mini from this worktree (sglang main + the sharar port
 # + sgl-project/sglang#51926) in env envs/sglang-main, text only. TP = number of GPUs (TP1 on one GB200: the cookbook's
 # single-GPU DSpark recipe; TP4: its GB300 recipe). Env: SPEC (DSPARK default, none: plain decode), CTX (131072),
-# MAXRUN (16), MODEL_DIR (default: the cached snapshot).
+# MAXRUN (16), MODEL_DIR (default: the cached snapshot), WT (the sglang tree to run; default sglang-main, ahead of the
+# env's editable install), MOE (expert sharing keep:per_request:budget), RELAX (relaxed acceptance top-k:margin[:soft s];
+# k huge and margin inf with s: the soft rule on every draft).
 S=/ddn/scratch/cornell/cchang
-WT=$S/sglang-main
+WT=${WT:-$S/sglang-main}
 ENV=$S/envs/sglang-main
 gpus=$1; port=$2; shift 2
-export HF_HOME=$S/hf_home HF_HUB_OFFLINE=1 SGLANG_RUST_BUILD_MODE=never
+export HF_HOME=$S/hf_home HF_HUB_OFFLINE=1 SGLANG_RUST_BUILD_MODE=never PYTHONPATH=$WT/python${PYTHONPATH:+:$PYTHONPATH}
+[ -n "$MOE" ] && export SGLANG_SHARAR_MOE=$MOE
+if [ -n "$RELAX" ]; then IFS=: read -r rk rm rs <<< "$RELAX"
+  export SGLANG_DFLASH_RELAXED_TOP_K=$rk SGLANG_DFLASH_RELAXED_MARGIN=$rm; [ -n "$rs" ] && export SGLANG_DFLASH_RELAXED_SOFT=$rs; fi
 export XDG_CACHE_HOME=$S/cache TRITON_CACHE_DIR=$S/triton_cache TORCH_EXTENSIONS_DIR=$S/torch_extensions
 export CUDA_HOME=$ENV/lib/python3.12/site-packages/nvidia/cu13
 export PATH=$ENV/bin:$CUDA_HOME/bin:$PATH  # $ENV/bin: ninja for the JIT kernels

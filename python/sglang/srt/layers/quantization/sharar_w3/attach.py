@@ -336,6 +336,94 @@ def attach(model, arch: str, directory: str | None = None, revision: str | None 
 
 # ------------------------------------------------------------------ Flash-Next routed experts
 
+SHARE_MIN = 8  # sharar model/nemotron/moe.py: under a binding cap each token keeps at least its top SHARE_MIN
+
+
+def route_budget_sigmoid(logits: torch.Tensor, bias: torch.Tensor | None, k: int, keep: int, budget: int,
+                         slots: torch.Tensor | None = None, steps: int = 1, per_request: int = 0, repeat: bool = True):
+    """sharar's Nemotron budgeted routing (model/nemotron/moe.py `route_budget`) for sigmoid routers: logits [R, E] ->
+    (int32 ids [R, k], fp32 weights [R, k], renormalized, without the routed scaling factor). A row ranks experts by
+    sigmoid + bias (equal scores: the lower expert) and its weights are its plain sigmoid scores. The call's set is every
+    real row's top `keep` (when that union exceeds the cap, each row's top `fallback` only: cap / rows within
+    [SHARE_MIN, keep), from the call's shape), then the experts with the most routing weight over the real rows' top k
+    (each row's top-k sigmoid scores normalized), up to the cap min(budget, per_request x real requests) (or `budget`
+    without `per_request`). Each real row takes those of its top k in the set, in rank order; its other slots and a
+    padded row's (slots[r // steps] == 0) name its top expert at weight 0 with `repeat`, else no expert (id E).
+    Plain tensor ops at static shapes, no host sync: CUDA-graph capturable (speed is not the point; sharar's own is Triton)."""
+    r, e = logits.shape
+    dev = logits.device
+    s = torch.sigmoid(logits.float())
+    choice = s + bias.float() if bias is not None else s
+    cand = torch.sort(-choice, dim=1, stable=True).indices[:, :k]  # rank order, ties to the lower expert
+    p = s.gather(1, cand)
+    if slots is None:
+        real = torch.ones(r, dtype=torch.bool, device=dev)
+    else:
+        real = (slots != 0).repeat_interleave(steps)[:r]
+    reqs = real.view(-1, steps)[:, 0].sum() if r % steps == 0 else real.sum()
+
+    def union(top: int) -> torch.Tensor:  # the real rows' top `top`, as a mask over E (padded rows add nothing)
+        ids = torch.where(real[:, None], cand[:, :top], e)
+        return torch.zeros(e + 1, dtype=torch.bool, device=dev).scatter_(0, ids.reshape(-1), True)[:e]
+
+    core = union(keep)
+    cap = torch.full((), budget, dtype=torch.int64, device=dev)
+    if per_request > 0:
+        cap = torch.minimum(cap, per_request * reqs)
+    cap_shape = min(budget, per_request * (r // steps)) if per_request else budget  # sharar's fallback rule: the call's shape
+    g = max(min(SHARE_MIN, keep), min(keep, cap_shape // r)) if budget else keep
+    if budget and g < keep:
+        core = torch.where(core.sum() > cap, union(g), core)
+    dense = torch.zeros(r, e, dtype=torch.float32, device=dev).scatter_(1, cand, p)
+    dense = torch.where(real[:, None], dense / dense.sum(1, keepdim=True).clamp_min(1e-30), 0.0)
+    score = dense.sum(0)
+    key = torch.where(core | (score <= 0), -1.0, score)
+    order = torch.sort(-key, stable=True).indices  # highest score first, ties to the lower expert
+    rank = torch.empty_like(order).scatter_(0, order, torch.arange(e, device=dev))
+    need = (cap - core.sum()).clamp_min(0) if budget else torch.zeros((), dtype=torch.int64, device=dev)
+    chosen_set = core | ((key > 0) & (rank < need))
+    pull = chosen_set[cand] & real[:, None]
+    slot = torch.cumsum(pull.to(torch.int64), 1) - 1
+    dest = torch.where(pull, slot, k)  # column k collects what is not kept
+    w_kept = torch.where(pull, p, 0.0)
+    w_kept = w_kept / (w_kept.sum(1, keepdim=True) + 1e-20)
+    fill = cand[:, :1].expand(r, k) if repeat else torch.full((r, k), e, dtype=cand.dtype, device=dev)
+    if repeat and slots is not None:  # a padded row: row 0's top expert, weight 0
+        fill = torch.where(real[:, None], fill, cand[:1, :1].expand(r, k))
+    ids = torch.cat([fill, fill[:, :1]], 1).scatter_(1, dest, cand)[:, :k]
+    w = torch.zeros(r, k + 1, dtype=torch.float32, device=dev).scatter_(1, dest, w_kept)[:, :k]
+    return ids.to(torch.int32), w
+
+
+class BudgetSigmoidGate(torch.nn.Module):
+    """Expert sharing for a router that returns (weights, ids) itself (Inkling-2's `Inkling2Gate`: sigmoid + bias choice,
+    logsigmoid-renormalized top-k weights times route_scale and the global scale): in decode and verify forwards the
+    call's experts come from `route_budget_sigmoid` (the same rule as Nemotron's); other forwards use the gate as is."""
+
+    def __init__(self, base, keep: int, per_request: int, budget: int):
+        super().__init__()
+        self.base, self.keep, self.per_request, self.budget = base, keep, per_request, budget
+
+    def forward(self, x):
+        if not _ACTIVE or _SLOTS is None or x.shape[0] == 0:
+            return self.base(x)
+        from sglang.kernels.ops.moe.inkling2_route import route_topk
+        from sglang.kernels.ops.gemm.inkling2_linear import linear, linear_k_group_partials, uses_k_groups
+        g = self.base
+        rows, reqs = x.shape[0], _SLOTS.numel()
+        # a verify call holds reqs x steps rows; any other split (a row subset) counts every row as real, at one step
+        steps, slots = (rows // reqs, _SLOTS) if rows % reqs == 0 else (1, None)
+        _note(f"expert sharing in decode/verify (rows {rows}, steps {steps})")
+        if uses_k_groups(x, g.weight):
+            partials = linear_k_group_partials(x.contiguous(), g.weight)
+        else:
+            partials = linear(x, g.weight, out_dtype=torch.float32)[None]
+        logits, _ = route_topk(partials, g.bias, g.topk)  # the router logits, summed as the gate sums them
+        ids, w = route_budget_sigmoid(logits, g.bias, g.topk, self.keep, self.budget, slots, steps,
+                                      per_request=self.per_request, repeat=True)
+        return w * g.route_scale * g._one, ids
+
+
 class BudgetTopK:
     """sharar's expert sharing (`SHARAR_MOE_KEEP` / `SHARAR_MOE_BUDGET`, model/flashnext/moe.py `route`): in decode and
     verify forwards a call reads at most a budget of distinct experts chosen for all its rows (`route.route_budget`);
@@ -447,6 +535,13 @@ def attach_moe(model, directory: str | None, sharing: tuple[int, int, int] | Non
     blocks = 0
     echecks = []
     for name, block in model.named_modules():
+        if sharing is not None and "mtp" not in name and type(getattr(block, "gate", None)).__name__ == "Inkling2Gate":
+            if ckpt is not None:
+                raise ValueError("3-bit routed experts are not ported for Inkling-2")
+            keep, per_request, budget = sharing
+            block.gate = BudgetSigmoidGate(block.gate, keep, per_request, budget)
+            blocks += 1
+            continue
         if "mtp" in name or not (hasattr(block, "topk") and hasattr(block, "experts")):
             continue
         hit = re.search(r"layers\.(\d+)\.", name + ".")
