@@ -1,0 +1,134 @@
+"""Summarize the Inkling-2-Mini GPQA Diamond sweeps into CSVs.
+
+Reads the exact DSpark baseline (runs_inkling/ik-dspark-g120k-s*), the soft-rule sweep (runs_inkling/sweep_soft) and the
+expert-sharing sweep (runs_inkling/sweep_moe), their acceptance logs (accept.tsv) and the sharing gain estimates
+(summary/moe_replay.csv from inkling_moe_replay.py with REPLAY_CSV), and writes summary/inkling_runs.csv (one row per
+run) and summary/inkling_summary.csv (one row per configuration: mean and std over complete seeds, the change against
+the same drafter's exact runs). A seed counts as complete with all 198 items.
+usage: inkling_summarize.py [RUNS_DIR]"""
+import csv, glob, json, os, re, statistics, sys
+from collections import defaultdict
+
+RUNS = sys.argv[1] if len(sys.argv) > 1 else "/ddn/scratch/cornell/cchang/sharar_port/runs_inkling"
+OUT = f"{RUNS}/summary"; os.makedirs(OUT, exist_ok=True)
+N_ITEMS = 198
+DRAFTER = {"dspark": "DSpark", "dflash2": "DFlash2"}
+
+
+def items(run_dir):
+    out = {}
+    for f in glob.glob(f"{run_dir}/gpqa/s*.json"):
+        j = json.load(open(f))
+        for x in (j["items"] if isinstance(j, dict) else j):
+            out[x["id"]] = x
+    return list(out.values())
+
+
+def accept_soft():
+    acc = {}
+    p = f"{RUNS}/sweep_soft/accept.tsv"
+    for line in open(p) if os.path.exists(p) else []:
+        job, drafter, rule, code, mean, n = line.rstrip("\n").split("\t")
+        acc[(drafter, code)] = float(mean)
+    return acc
+
+
+def accept_moe():
+    acc = {}
+    p = f"{RUNS}/sweep_moe/accept.tsv"
+    for line in open(p) if os.path.exists(p) else []:
+        job, drafter, moe, b, seed, mean, n = line.rstrip("\n").split("\t")
+        acc[(drafter, moe, b, seed)] = float(mean)
+    return acc
+
+
+def soft_rule(code):
+    if code == "exact":
+        return "exact", "", ""
+    m = re.fullmatch(r"u([0-9.]+)", code)
+    if m:
+        return "ungated (Hibana)", "", m.group(1)
+    m = re.fullmatch(r"k(\d+)m([0-9.]+)s([0-9.]+)", code)
+    return f"gated {m.group(1)}:{m.group(2)}", f"{m.group(1)}:{m.group(2)}", m.group(3)
+
+
+runs = []
+# the exact DSpark baseline (sglang-main tree, 16 live requests a seed)
+def log_accept(path):  # mean of a server log's "accept len" lines
+    v = [float(x) for x in re.findall(r"accept len: ([0-9.]+)", open(path, errors="ignore").read())] if os.path.exists(path) else []
+    return round(statistics.mean(v), 3) if v else ""
+
+
+BASE_LOGS = os.path.expanduser("~/sglang/sharar_port/logs/inkling_gpqa_server_g{seed}_237591.log")  # one server a seed
+for d in sorted(glob.glob(f"{RUNS}/ik-dspark-g120k-s[0-9]")):
+    runs.append(dict(sweep="baseline", drafter="DSpark", setting="exact", rule="exact", gate="", s="", keep="", per_request="",
+                     budget="", batch=16, seed=int(d[-1]), dir=d, accept_len=log_accept(BASE_LOGS.format(seed=d[-1]))))
+sa = accept_soft()
+for d in sorted(glob.glob(f"{RUNS}/sweep_soft/ik-*-g120k-s[0-9]")):
+    m = re.fullmatch(r"ik-(dspark|dflash2)-(.+)-g120k-s(\d)", os.path.basename(d))
+    drafter, code, seed = m.groups()
+    rule, gate, s = soft_rule(code)
+    runs.append(dict(sweep="soft rule", drafter=DRAFTER[drafter], setting=code, rule=rule, gate=gate, s=s, keep="", per_request="",
+                     budget="", batch=16, seed=int(seed), dir=d, accept_len=sa.get((drafter, code), "")))
+ma = accept_moe()
+for d in sorted(glob.glob(f"{RUNS}/sweep_moe/ik-*-b*-g120k-s[0-9]")):
+    m = re.fullmatch(r"ik-(dspark|dflash2)-m(\d+)_(\d+)_(\d+)-b(\d+)-g120k-s(\d)", os.path.basename(d))
+    drafter, keep, per, budget, b, seed = m.groups()
+    moe = f"{keep}:{per}:{budget}"
+    runs.append(dict(sweep="expert sharing", drafter=DRAFTER[drafter], setting=moe, rule="exact", gate="", s="", keep=int(keep),
+                     per_request=int(per), budget=int(budget), batch=int(b), seed=int(seed), dir=d,
+                     accept_len=ma.get((drafter, moe, b, seed), "")))
+
+for r in runs:
+    it = items(r["dir"])
+    toks = [x.get("completion_tokens") or 0 for x in it]
+    r.update(model="Inkling-2-Mini", items=len(it), complete=len(it) == N_ITEMS, correct=sum(bool(x.get("correct")) for x in it),
+             accuracy=round(100 * sum(bool(x.get("correct")) for x in it) / len(it), 2) if it else "",
+             capped=sum(bool(x.get("capped")) for x in it), median_tokens=int(statistics.median(toks)) if toks else "",
+             mean_tokens=int(statistics.mean(toks)) if toks else "")
+
+cols = ["model", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",
+        "complete", "correct", "accuracy", "capped", "median_tokens", "mean_tokens", "accept_len", "dir"]
+with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=cols); w.writeheader(); w.writerows({k: r.get(k, "") for k in cols} for r in runs)
+
+# per configuration
+groups = defaultdict(list)
+for r in runs:
+    groups[(r["sweep"], r["drafter"], r["setting"], r["batch"])].append(r)
+exact = {}
+for (sweep, drafter, setting, b), rs in groups.items():
+    if setting == "exact":
+        done = [r["accuracy"] for r in rs if r["complete"]]
+        if done:
+            exact.setdefault(drafter, []).extend(done)
+replay = {}
+p = f"{OUT}/moe_replay.csv"
+for row in csv.DictReader(open(p)) if os.path.exists(p) else []:
+    replay[(row["dump"], row["moe"])] = row
+summary = []
+for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]), kv[0][3])):
+    done = [r for r in rs if r["complete"]]
+    accs = [r["accuracy"] for r in done]
+    ex = statistics.mean(exact[drafter]) if exact.get(drafter) else None
+    est = replay.get((f"{drafter.lower()}_b{b}", setting), {}) if sweep == "expert sharing" else {}
+    al = [float(r["accept_len"]) for r in rs if r["accept_len"] != ""]
+    first = rs[0]
+    summary.append(dict(
+        model="Inkling-2-Mini", sweep=sweep, drafter=drafter, setting=setting, rule=first["rule"], gate=first["gate"], s=first["s"],
+        keep=first["keep"], per_request=first["per_request"], budget=first["budget"],
+        call_cap=min(first["budget"], first["per_request"] * b) if sweep == "expert sharing" else "", batch=b,
+        seeds_complete=len(done), seeds_started=len(rs),
+        acc_mean=round(statistics.mean(accs), 2) if accs else "", acc_std=round(statistics.stdev(accs), 2) if len(accs) > 1 else "",
+        acc_by_seed=" / ".join(f"{r['accuracy']}" for r in sorted(done, key=lambda r: r["seed"])),
+        delta_vs_exact_pts=round(statistics.mean(accs) - ex, 2) if accs and ex is not None and setting != "exact" else "",
+        capped_total=sum(r["capped"] for r in done), mean_tokens=int(statistics.mean(r["mean_tokens"] for r in done)) if done else "",
+        accept_len=round(statistics.mean(al), 3) if al else "",
+        est_speedup_bw_bound=est.get("est_step_speedup_bw_bound", ""), experts_per_call=est.get("experts_per_call", ""),
+        experts_per_call_noshare=est.get("experts_per_call_noshare", ""), weight_kept_per_token=est.get("weight_kept_per_token", "")))
+with open(f"{OUT}/inkling_summary.csv", "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(summary[0])); w.writeheader(); w.writerows(summary)
+print(f"{len(runs)} runs ({sum(r['complete'] for r in runs)} complete), {len(summary)} configurations -> {OUT}/inkling_summary.csv")
+for s in summary:
+    print(f"{s['sweep']:15s} {s['drafter']:8s} {str(s['setting']):18s} b{s['batch']:<3} seeds {s['seeds_complete']}/{s['seeds_started']} "
+          f"acc {s['acc_mean']!s:>6} ±{s['acc_std']!s:<5} Δ {s['delta_vs_exact_pts']!s:>6} capped {s['capped_total']:>3} accept {s['accept_len']!s:>6}")

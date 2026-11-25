@@ -6,8 +6,8 @@ that survives (its kept top-8 weights before renormalization), and a bandwidth-b
 reads (expert weights per distinct expert, the rest of each layer visit, the vocabulary head, the drafter, and the
 requests' KV at their dumped lengths) against the step without sharing. That is the regime of a DGX Spark, where
 Hibana's sharing gains come from; a GB200 step is further from bandwidth-bound, so its gain is smaller.
-usage: inkling_moe_replay.py DUMP_DIR [DUMP_DIR ...]"""
-import glob, importlib.util, statistics, sys
+usage: inkling_moe_replay.py DUMP_DIR [DUMP_DIR ...]   (REPLAY_CSV=path appends one row per dump x setting)"""
+import csv, glob, importlib.util, os, statistics, sys
 from pathlib import Path
 
 import torch
@@ -87,10 +87,21 @@ def replay(d):
           f"{EXPERT * 48 * statistics.mean(d0_all) * len(fwds) / base_bytes:.0%} of a step's bytes")
     print(f"{'MOE keep:per_req:budget':>24} {'experts/call':>13} {'expert reads':>13} {'est. step speedup':>18} "
           f"{'weight kept/token':>18} {'tokens losing an expert':>24}")
+    rows_csv = []
     for st in GRID:
         by, dist, kw, lose = out[st]
+        rows_csv.append({"dump": Path(d).name, "moe": ":".join(map(str, st)), "forwards": len(fwds),
+                         "live_requests": round(statistics.mean(reqs), 1), "experts_per_call_noshare": round(statistics.mean(d0_all), 1),
+                         "experts_per_call": round(statistics.mean(dist), 1),
+                         "expert_reads_change": round(statistics.mean(dist) / statistics.mean(d0_all) - 1, 3),
+                         "est_step_speedup_bw_bound": round(base_bytes / by, 3), "weight_kept_per_token": round(statistics.mean(kw), 4),
+                         "tokens_losing_an_expert": round(statistics.mean(lose), 3)})
         print(f"{':'.join(map(str, st)):>24} {statistics.mean(dist):>13.1f} {statistics.mean(dist) / statistics.mean(d0_all) - 1:>+13.0%} "
               f"{base_bytes / by:>17.2f}x {statistics.mean(kw):>18.1%} {statistics.mean(lose):>24.0%}")
+    if os.environ.get("REPLAY_CSV"):
+        new = not os.path.exists(os.environ["REPLAY_CSV"])
+        with open(os.environ["REPLAY_CSV"], "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows_csv[0])); new and w.writeheader(); w.writerows(rows_csv)
 
 
 if __name__ == "__main__":
