@@ -184,6 +184,15 @@ class Inkling2ModelConfig(InklingModelConfig):
         loop = self.loop_config
         return range(0) if loop is None else range(loop["core_start"], loop["core_end"])
 
+    def resolve_dflash_capture_layers(self, layer_ids):
+        # Inkling features end with the post-final-norm state.
+        ids = list(layer_ids) if layer_ids is not None else []
+        if (not ids or ids != sorted(set(ids)) or ids[0] < 0
+                or ids[-1] != self.num_layer_visits):
+            raise ValueError("Inkling draft capture ids must be sorted, unique, "
+                             "and end at the final-norm layer visit")
+        return ids
+
     @property
     def num_layer_visits(self) -> int:
         if self.loop_config is None:

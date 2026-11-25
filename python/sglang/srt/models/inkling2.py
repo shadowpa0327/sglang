@@ -523,6 +523,13 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def capture_aux_hidden_states(self) -> bool:
         return self.llm is not None and bool(self.llm.layers_to_capture)
 
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        # Both drafts use native post-residual visit features and final norm.
+        self.set_dspark_layers_to_capture(layer_ids)
+
+    def get_dflash_valid_vocab_size(self) -> int:
+        return int(self.text_config.vocab_size)
+
     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
         num_visits = self.llm.config.num_layer_visits
         if (

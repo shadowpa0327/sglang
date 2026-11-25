@@ -253,10 +253,15 @@ def _resolve_dflash_aux_hidden_state(
                 target_num_layers,
             )
 
-        target_layer_ids = dflash_draft_config.resolve_target_layer_ids(
-            target_num_layers=int(target_num_layers),
-            draft_num_layers=int(draft_num_layers),
-        )
+        capture_resolver = getattr(model_config.hf_text_config,
+                                   "resolve_dflash_capture_layers", None)
+        if callable(capture_resolver):
+            target_layer_ids = capture_resolver(dflash_draft_config.target_layer_ids)
+        else:
+            target_layer_ids = dflash_draft_config.resolve_target_layer_ids(
+                target_num_layers=int(target_num_layers),
+                draft_num_layers=int(draft_num_layers),
+            )
 
         # These Muse drafts use HF layer-output ids, while the Muse target captures
         # before each layer. Legacy Muse drafts already store layer-input ids.

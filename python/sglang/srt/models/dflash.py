@@ -253,6 +253,7 @@ def candidate_topk(
     k: int,
     *,
     with_partition: bool = False,
+    valid_vocab_size: Optional[int] = None,
     merged_unary_transform: Optional[Tuple[float, Optional[float]]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids / vals [N, K].
@@ -286,6 +287,10 @@ def candidate_topk(
         if tp
         else int(lm_head.shard_indices.num_org_elements)
     )
+    if valid_vocab_size is not None:
+        if not tp:
+            raise ValueError("This Inkling benchmark integration is validated for TP1")
+        num_org = min(num_org, int(valid_vocab_size))
     logits = _project_candidate_logits(
         hidden, lm_head, num_org=num_org, use_quant_head=use_quant_head
     )
@@ -1245,9 +1250,13 @@ class DFlashDraftModel(nn.Module):
             target_num_layers = max(draft_config.target_layer_ids) + 1
         else:
             target_num_layers = num_layers
-        target_layer_ids = draft_config.resolve_target_layer_ids(
-            target_num_layers=target_num_layers, draft_num_layers=num_layers
-        )
+        # Explicit feature ids are validated against the actual target
+        # by its capture adapter; here only the projection width is needed.
+        target_layer_ids = draft_config.target_layer_ids
+        if target_layer_ids is None:
+            target_layer_ids = draft_config.resolve_target_layer_ids(
+                target_num_layers=target_num_layers, draft_num_layers=num_layers
+            )
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
@@ -1810,7 +1819,7 @@ class CandidateSelector(nn.Module):
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
-        return _score_edges(
+        scores = _score_edges(
             predecessor_table=self.predecessor_codebook,
             successor_table=self.successor_codebook,
             candidate_ids=candidate_ids,
@@ -1819,6 +1828,8 @@ class CandidateSelector(nn.Module):
             anchor_token_ids=anchor_token_ids,
             top_k=self.top_k,
         )
+        cap = getattr(self, "post_softcap", None)
+        return cap * torch.tanh(scores / cap) if cap else scores
 
     def sample_path(
         self,
@@ -1905,6 +1916,12 @@ class DFlash2DraftModel(DFlashDraftModel):
             state_rank=draft_config.selector_rank,
             top_k=draft_config.selector_top_k,
         )
+        self.selector_softcap_mode = config.dflash_config.get("selector_softcap_mode", "before_correction")
+        if self.selector_softcap_mode not in ("before_correction", "after_correction"):
+            raise ValueError(self.selector_softcap_mode)
+        self.candidate_selector.post_softcap = (draft_config.final_logit_softcapping
+            if self.selector_softcap_mode == "after_correction" else None)
+        self.valid_vocab_size = None
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
@@ -1922,7 +1939,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         if self.draft_config.output_multiplier != 1.0:
             logits.mul_(self.draft_config.output_multiplier)
         softcap = self.draft_config.final_logit_softcapping
-        if softcap is not None:
+        if softcap is not None and self.selector_softcap_mode == "before_correction":
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
@@ -1945,7 +1962,8 @@ class DFlash2DraftModel(DFlashDraftModel):
             )
             return ids, vals
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden, self.lm_head, self.candidate_selector.top_k,
+            valid_vocab_size=self.valid_vocab_size
         )
         return ids, self._transform_unary_logits(vals)
 

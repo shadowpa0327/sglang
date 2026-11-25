@@ -595,6 +595,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
+        vocab_resolver = getattr(target_worker.model_runner.model,
+                                 "get_dflash_valid_vocab_size", None)
+        if self.selector is not None and callable(vocab_resolver):
+            self.draft_model.valid_vocab_size = vocab_resolver()
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
         self.lilicorr = self.draft_model.lilicorr
