@@ -11,13 +11,18 @@ from collections import defaultdict
 
 RUNS = sys.argv[1] if len(sys.argv) > 1 else "/ddn/scratch/cornell/cchang/sharar_port/runs_inkling"
 OUT = f"{RUNS}/summary"; os.makedirs(OUT, exist_ok=True)
-N_ITEMS = 198
+N_ITEMS = {"gpqa": 198, "lcb_v6_2408_2505": 454}  # a seed is complete with all of its task's items
 DRAFTER = {"dspark": "DSpark", "dflash2": "DFlash2"}
+
+
+def task_of(run_dir):
+    tasks = [os.path.basename(os.path.dirname(f)) for f in glob.glob(f"{run_dir}/*/s*.json")]
+    return tasks[0] if tasks else "gpqa"
 
 
 def items(run_dir):
     out = {}
-    for f in glob.glob(f"{run_dir}/gpqa/s*.json"):
+    for f in glob.glob(f"{run_dir}/{task_of(run_dir)}/s*.json"):
         j = json.load(open(f))
         for x in (j["items"] if isinstance(j, dict) else j):
             out[x["id"]] = x
@@ -64,9 +69,9 @@ for d in sorted(glob.glob(f"{RUNS}/ik-dspark-g120k-s[0-9]")):
     runs.append(dict(sweep="baseline", drafter="DSpark", setting="exact", rule="exact", gate="", s="", keep="", per_request="",
                      budget="", batch=16, seed=int(d[-1]), dir=d, accept_len=log_accept(BASE_LOGS.format(seed=d[-1]))))
 sa = accept_soft()
-for d in sorted(glob.glob(f"{RUNS}/sweep_soft/ik-*-g120k-s[0-9]")):
-    m = re.fullmatch(r"ik-(dspark|dflash2)-(.+)-g120k-s(\d)", os.path.basename(d))
-    drafter, code, seed = m.groups()
+for d in sorted(glob.glob(f"{RUNS}/sweep_soft/ik-*-g120k-s[0-9]") + glob.glob(f"{RUNS}/sweep_soft_*/ik-*-g120k-s[0-9]")):
+    m = re.fullmatch(r"ik-(dspark|dflash2)-(.+?)(-lcb_v6_2408_2505)?-g120k-s(\d)", os.path.basename(d))
+    drafter, code, _, seed = m.groups()
     rule, gate, s = soft_rule(code)
     runs.append(dict(sweep="soft rule", drafter=DRAFTER[drafter], setting=code, rule=rule, gate=gate, s=s, keep="", per_request="",
                      budget="", batch=16, seed=int(seed), dir=d, accept_len=sa.get((drafter, code), "")))
@@ -99,8 +104,9 @@ def sharing_valid(tag):
 for r in runs:
     it = items(r["dir"])
     r["_items"] = it
+    r["task"] = task_of(r["dir"])
     toks = [x.get("completion_tokens") or 0 for x in it]
-    r.update(model="Inkling-2-Mini", items=len(it), complete=len(it) == N_ITEMS, correct=sum(bool(x.get("correct")) for x in it),
+    r.update(model="Inkling-2-Mini", items=len(it), complete=len(it) == N_ITEMS.get(r["task"], -1), correct=sum(bool(x.get("correct")) for x in it),
              accuracy=round(100 * sum(bool(x.get("correct")) for x in it) / len(it), 2) if it else "",
              capped=sum(bool(x.get("capped")) for x in it), median_tokens=int(statistics.median(toks)) if toks else "",
              unparsed=sum(1 for x in it if not x.get("capped") and not x.get("pred")),  # answer regex found no letter
@@ -108,7 +114,7 @@ for r in runs:
              valid=sharing_valid(os.path.basename(r["dir"])) if r["sweep"] == "expert sharing" else True,
              mean_tokens=int(statistics.mean(toks)) if toks else "")
 
-cols = ["model", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",
+cols = ["model", "task", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",
         "complete", "valid", "correct", "accuracy", "capped", "unparsed", "median_tokens", "mean_tokens", "mean_reasoning_tokens",
         "accept_len", "dir"]
 with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
@@ -117,7 +123,7 @@ with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
 # per configuration
 groups = defaultdict(list)
 for r in runs:
-    groups[(r["sweep"], r["drafter"], r["setting"], r["batch"])].append(r)
+    groups[(r["task"], r["sweep"], r["drafter"], r["setting"], r["batch"])].append(r)
 exact, exact_len = {}, {}
 
 
@@ -129,28 +135,28 @@ def per_question_tokens(rs):  # question id -> mean completion tokens over the g
     return {q: statistics.mean(v) for q, v in acc.items()}
 
 
-for (sweep, drafter, setting, b), rs in groups.items():
+for (task, sweep, drafter, setting, b), rs in groups.items():
     if setting == "exact":
         done = [r for r in rs if r["complete"]]
         if done:
-            exact.setdefault(drafter, []).extend(r["accuracy"] for r in done)
-            exact_len.setdefault(drafter, []).extend(done)
+            exact.setdefault((task, drafter), []).extend(r["accuracy"] for r in done)
+            exact_len.setdefault((task, drafter), []).extend(done)
 replay = {}
 p = f"{OUT}/moe_replay.csv"
 for row in csv.DictReader(open(p)) if os.path.exists(p) else []:
     replay[(row["dump"], row["moe"])] = row
 summary = []
-for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]), kv[0][3])):
+for (task, sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], str(kv[0][3]), kv[0][4])):
     done = [r for r in rs if r["complete"] and r["valid"] is not False]
     accs = [r["accuracy"] for r in done]
-    ex = statistics.mean(exact[drafter]) if exact.get(drafter) else None
+    ex = statistics.mean(exact[(task, drafter)]) if exact.get((task, drafter)) else None
     est = replay.get((f"{drafter.lower()}_b{b}", setting), {}) if sweep == "expert sharing" else {}
     al = [float(r["accept_len"]) for r in rs if r["accept_len"] != ""]
     first = rs[0]
     # output-length growth against the same drafter's exact runs: mean tokens, and the median over questions of each
     # question's mean length (over seeds) relative to its exact mean length
     tok = [x.get("completion_tokens") or 0 for r in done for x in r["_items"]]
-    ex_runs = exact_len.get(drafter, [])
+    ex_runs = exact_len.get((task, drafter), [])
     ex_tok = [x.get("completion_tokens") or 0 for r in ex_runs for x in r["_items"]]
     growth = round(100 * (statistics.mean(tok) / statistics.mean(ex_tok) - 1), 1) if tok and ex_tok and setting != "exact" else ""
     pq, pe = per_question_tokens(done), per_question_tokens(ex_runs)
@@ -161,7 +167,7 @@ for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (k
     steps = (round((statistics.mean(tok) / statistics.mean(al)) / (statistics.mean(ex_tok) / statistics.mean(ex_al)), 3)
              if tok and al and ex_tok and ex_al and setting != "exact" else "")
     summary.append(dict(
-        model="Inkling-2-Mini", sweep=sweep, drafter=drafter, setting=setting, rule=first["rule"], gate=first["gate"], s=first["s"],
+        model="Inkling-2-Mini", task=task, sweep=sweep, drafter=drafter, setting=setting, rule=first["rule"], gate=first["gate"], s=first["s"],
         keep=first["keep"], per_request=first["per_request"], budget=first["budget"],
         call_cap=min(first["budget"], first["per_request"] * b) if sweep == "expert sharing" else "", batch=b,
         seeds_complete=len(done), seeds_started=len(rs),
@@ -181,6 +187,6 @@ with open(f"{OUT}/inkling_summary.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(summary[0])); w.writeheader(); w.writerows(summary)
 print(f"{len(runs)} runs ({sum(r['complete'] for r in runs)} complete), {len(summary)} configurations -> {OUT}/inkling_summary.csv")
 for s in summary:
-    print(f"{s['sweep']:15s} {s['drafter']:8s} {str(s['setting']):18s} b{s['batch']:<3} seeds {s['seeds_complete']}/{s['seeds_started']} "
+    print(f"{s['task'][:4]:4s} {s['sweep']:15s} {s['drafter']:8s} {str(s['setting']):18s} b{s['batch']:<3} seeds {s['seeds_complete']}/{s['seeds_started']} "
           f"acc {s['acc_mean']!s:>6} ±{s['acc_std']!s:<5} Δ {s['delta_vs_exact_pts']!s:>6} capped {s['capped_total']:>3} accept {s['accept_len']!s:>6} "
           f"tokens {s['mean_tokens']!s:>6} ({s['tokens_growth_pct']!s:>5}%, paired x{s['paired_length_ratio']!s:<5})")
