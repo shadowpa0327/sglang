@@ -98,16 +98,19 @@ def sharing_valid(tag):
 
 for r in runs:
     it = items(r["dir"])
+    r["_items"] = it
     toks = [x.get("completion_tokens") or 0 for x in it]
     r.update(model="Inkling-2-Mini", items=len(it), complete=len(it) == N_ITEMS, correct=sum(bool(x.get("correct")) for x in it),
              accuracy=round(100 * sum(bool(x.get("correct")) for x in it) / len(it), 2) if it else "",
              capped=sum(bool(x.get("capped")) for x in it), median_tokens=int(statistics.median(toks)) if toks else "",
              unparsed=sum(1 for x in it if not x.get("capped") and not x.get("pred")),  # answer regex found no letter
+             mean_reasoning_tokens=int(statistics.mean(x.get("reasoning_tokens") or 0 for x in it)) if it else "",
              valid=sharing_valid(os.path.basename(r["dir"])) if r["sweep"] == "expert sharing" else True,
              mean_tokens=int(statistics.mean(toks)) if toks else "")
 
 cols = ["model", "sweep", "drafter", "setting", "rule", "gate", "s", "keep", "per_request", "budget", "batch", "seed", "items",
-        "complete", "valid", "correct", "accuracy", "capped", "unparsed", "median_tokens", "mean_tokens", "accept_len", "dir"]
+        "complete", "valid", "correct", "accuracy", "capped", "unparsed", "median_tokens", "mean_tokens", "mean_reasoning_tokens",
+        "accept_len", "dir"]
 with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=cols); w.writeheader(); w.writerows({k: r.get(k, "") for k in cols} for r in runs)
 
@@ -115,12 +118,23 @@ with open(f"{OUT}/inkling_runs.csv", "w", newline="") as f:
 groups = defaultdict(list)
 for r in runs:
     groups[(r["sweep"], r["drafter"], r["setting"], r["batch"])].append(r)
-exact = {}
+exact, exact_len = {}, {}
+
+
+def per_question_tokens(rs):  # question id -> mean completion tokens over the given runs
+    acc = defaultdict(list)
+    for r in rs:
+        for x in r["_items"]:
+            acc[x["id"]].append(x.get("completion_tokens") or 0)
+    return {q: statistics.mean(v) for q, v in acc.items()}
+
+
 for (sweep, drafter, setting, b), rs in groups.items():
     if setting == "exact":
-        done = [r["accuracy"] for r in rs if r["complete"]]
+        done = [r for r in rs if r["complete"]]
         if done:
-            exact.setdefault(drafter, []).extend(done)
+            exact.setdefault(drafter, []).extend(r["accuracy"] for r in done)
+            exact_len.setdefault(drafter, []).extend(done)
 replay = {}
 p = f"{OUT}/moe_replay.csv"
 for row in csv.DictReader(open(p)) if os.path.exists(p) else []:
@@ -133,6 +147,19 @@ for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (k
     est = replay.get((f"{drafter.lower()}_b{b}", setting), {}) if sweep == "expert sharing" else {}
     al = [float(r["accept_len"]) for r in rs if r["accept_len"] != ""]
     first = rs[0]
+    # output-length growth against the same drafter's exact runs: mean tokens, and the median over questions of each
+    # question's mean length (over seeds) relative to its exact mean length
+    tok = [x.get("completion_tokens") or 0 for r in done for x in r["_items"]]
+    ex_runs = exact_len.get(drafter, [])
+    ex_tok = [x.get("completion_tokens") or 0 for r in ex_runs for x in r["_items"]]
+    growth = round(100 * (statistics.mean(tok) / statistics.mean(ex_tok) - 1), 1) if tok and ex_tok and setting != "exact" else ""
+    pq, pe = per_question_tokens(done), per_question_tokens(ex_runs)
+    ratios = [pq[q] / pe[q] for q in pq if q in pe and pe[q] > 0]
+    paired = round(statistics.median(ratios), 3) if ratios and setting != "exact" else ""
+    # verify rounds an answer takes (tokens / accept length) against the exact runs': below 1, fewer rounds per answer
+    ex_al = [float(r["accept_len"]) for r in ex_runs if r["accept_len"] != ""]
+    steps = (round((statistics.mean(tok) / statistics.mean(al)) / (statistics.mean(ex_tok) / statistics.mean(ex_al)), 3)
+             if tok and al and ex_tok and ex_al and setting != "exact" else "")
     summary.append(dict(
         model="Inkling-2-Mini", sweep=sweep, drafter=drafter, setting=setting, rule=first["rule"], gate=first["gate"], s=first["s"],
         keep=first["keep"], per_request=first["per_request"], budget=first["budget"],
@@ -142,6 +169,10 @@ for (sweep, drafter, setting, b), rs in sorted(groups.items(), key=lambda kv: (k
         acc_by_seed=" / ".join(f"{r['accuracy']}" for r in sorted(done, key=lambda r: r["seed"])),
         delta_vs_exact_pts=round(statistics.mean(accs) - ex, 2) if accs and ex is not None and setting != "exact" else "",
         capped_total=sum(r["capped"] for r in done), unparsed_total=sum(r["unparsed"] for r in done),
+        capped_rate_pct=round(100 * sum(r["capped"] for r in done) / sum(r["items"] for r in done), 2) if done else "",
+        median_tokens=int(statistics.median(tok)) if tok else "", tokens_growth_pct=growth, paired_length_ratio=paired,
+        verify_steps_ratio=steps,
+        mean_reasoning_tokens=int(statistics.mean(r["mean_reasoning_tokens"] for r in done)) if done else "",
         invalid_runs=sum(1 for r in rs if r["valid"] is False), mean_tokens=int(statistics.mean(r["mean_tokens"] for r in done)) if done else "",
         accept_len=round(statistics.mean(al), 3) if al else "",
         est_speedup_bw_bound=est.get("est_step_speedup_bw_bound", ""), experts_per_call=est.get("experts_per_call", ""),
@@ -151,4 +182,5 @@ with open(f"{OUT}/inkling_summary.csv", "w", newline="") as f:
 print(f"{len(runs)} runs ({sum(r['complete'] for r in runs)} complete), {len(summary)} configurations -> {OUT}/inkling_summary.csv")
 for s in summary:
     print(f"{s['sweep']:15s} {s['drafter']:8s} {str(s['setting']):18s} b{s['batch']:<3} seeds {s['seeds_complete']}/{s['seeds_started']} "
-          f"acc {s['acc_mean']!s:>6} ±{s['acc_std']!s:<5} Δ {s['delta_vs_exact_pts']!s:>6} capped {s['capped_total']:>3} accept {s['accept_len']!s:>6}")
+          f"acc {s['acc_mean']!s:>6} ±{s['acc_std']!s:<5} Δ {s['delta_vs_exact_pts']!s:>6} capped {s['capped_total']:>3} accept {s['accept_len']!s:>6} "
+          f"tokens {s['mean_tokens']!s:>6} ({s['tokens_growth_pct']!s:>5}%, paired x{s['paired_length_ratio']!s:<5})")
