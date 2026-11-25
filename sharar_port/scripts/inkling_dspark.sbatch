@@ -30,6 +30,10 @@ if [ ! -x $ENV/bin/python ] || ! $ENV/bin/python -c "import sglang, torch" 2>/de
   # no Rust toolchain here: build without the Rust extensions (gRPC, the Rust server, multimodal processors); text only
   SGLANG_BUILD_RUST_EXTS=none VIRTUAL_ENV=$ENV ~/.local/bin/uv pip install --prerelease=allow -e "$WT/python" > $LOGS/inkling_env_${SLURM_JOB_ID}.log 2>&1 \
     || { echo "env install failed"; tail -30 $LOGS/inkling_env_${SLURM_JOB_ID}.log; exit 1; }
+  # the JIT compiler must match the CUDA 13.0 runtime headers (FlashInfer: "CUDA compiler and CUDA toolkit headers are
+  # incompatible" with the 13.5 nvcc the resolver picks)
+  VIRTUAL_ENV=$ENV ~/.local/bin/uv pip install "nvidia-cuda-nvcc==13.0.*" "nvidia-cuda-crt==13.0.*" "nvidia-nvvm==13.0.*" \
+    "nvidia-cuda-cccl==13.0.*" >> $LOGS/inkling_env_${SLURM_JOB_ID}.log 2>&1
 fi
 $ENV/bin/python -c "import torch, sglang, importlib.metadata as m; print('torch', torch.__version__, '| sglang from', sglang.__file__, '| sglang-kernel', m.version('sglang-kernel'), '| flashinfer', m.version('flashinfer-python'))"
 # the pip CUDA toolkit for JIT builds (as env_gb200.sh does for the old env)
