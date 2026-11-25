@@ -51,6 +51,11 @@ def _dump_flush() -> None:
         _DUMP["buf"], _DUMP["chunk"] = [], _DUMP["chunk"] + 1
 
 
+if _DUMP_DIR:  # the last few sampled forwards, on a clean exit
+    import atexit
+    atexit.register(_dump_flush)
+
+
 def set_mode(forward_batch) -> None:
     """Called at the top of the target model's forward: decode and target-verify forwards read the 3-bit copies
     (and, with expert sharing, route under the budget)."""

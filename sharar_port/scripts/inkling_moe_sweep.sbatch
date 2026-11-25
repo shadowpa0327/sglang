@@ -14,6 +14,7 @@
 #SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=144
 #SBATCH -t 1-00:00:00
+#SBATCH --no-requeue
 #SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/inkling_moe_%j.out
 S=/ddn/scratch/cornell/cchang
 WT=$S/sglang-inkling-moe
@@ -36,7 +37,8 @@ run_unit() {  # run_unit <gpu> <drafter/moe/seed>
   case $moe in *:*:*) ;; *) echo "[gpu $g] $2: sharing must be keep:per_request:budget"; return 1 ;; esac
   tag=ik-$drafter-m${moe//:/_}-b$B-g120k-s$seed
   log=$LOGS/inkling_moe_server_${tag}_${SLURM_JOB_ID}.log
-  echo "[$(date -Is)] gpu $g: $tag"
+  local rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
+  echo "[$(date -Is)] gpu $g: $tag ($rev)"
   (unset RELAX; export WT SPEC=$spec MOE=$moe MAXRUN=$B; exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra) > $log 2>&1 &
   pid=$!
   until [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/health)" = 200 ]; do
@@ -46,7 +48,7 @@ run_unit() {  # run_unit <gpu> <drafter/moe/seed>
   (cd $S/sharar-eval && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run \
     --url http://127.0.0.1:$port --plain --model inkling-2-mini --label $tag --tasks gpqa --thinking --reasoning-effort xhigh \
     --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens 122880 --concurrency $B \
-    --engine "sglang $REV gb200 $spec tp1 moe=$moe batch=$B" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
+    --engine "sglang $rev gb200 $spec tp1 moe=$moe batch=$B" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
   echo "[$(date -Is)] gpu $g: $tag rc=$? $(tail -1 $LOGS/eval_${tag}_${SLURM_JOB_ID}.log | cut -c1-80)"
   python3 - "$log" "$drafter" "$moe" "$B" "$seed" "$SLURM_JOB_ID" >> $OUT/accept.tsv <<'EOF'
 import re, statistics, sys

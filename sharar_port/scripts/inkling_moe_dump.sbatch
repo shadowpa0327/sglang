@@ -11,6 +11,7 @@
 #SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=144
 #SBATCH -t 1:30:00
+#SBATCH --no-requeue
 #SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/inkling_moe_dump_%j.out
 S=/ddn/scratch/cornell/cchang
 WT=$S/sglang-inkling-moe
