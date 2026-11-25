@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measurement for the Inkling-2-Mini expert-sharing grid: router logits of live GPQA verify forwards, replayed offline
 # through each sharing setting (distinct experts a call reads, routing weight each token keeps). One GPU per
-# drafter x batch (DSpark / DFlash2 at 4 and 16 live requests), eager (CUDA graphs replay no Python, so no dump), sharing
+# drafter x batch (DSpark / DFlash2 at 4 and 16 live requests), eager (CUDA graphs replay no Python, so no dump: decode and prefill graphs off), sharing
 # at the no-op 4:64:128 so the routing is the baseline's. Dumps: sharar_port/moe_dump/<drafter>_b<B>/.
 # Usage: sbatch inkling_moe_dump.sbatch   Env: MINUTES (15 of traffic), EVERY (dump every Nth forward, 20)
 #SBATCH -J ik-moe-dump
@@ -27,7 +27,7 @@ measure() {  # measure <gpu> <drafter> <batch>
   esac
   rm -rf $dir; log=$LOGS/inkling_moe_dump_server_${drafter}_b${b}_${SLURM_JOB_ID}.log
   (unset RELAX; export WT SPEC=$spec MOE=4:64:128 MAXRUN=$b SGLANG_SHARAR_MOE_DUMP=$dir SGLANG_SHARAR_MOE_DUMP_EVERY=${EVERY:-20}
-   exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra --disable-cuda-graph) > $log 2>&1 &
+   exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra --disable-decode-cuda-graph --disable-prefill-cuda-graph) > $log 2>&1 &
   pid=$!
   until [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/health)" = 200 ]; do
     kill -0 $pid 2>/dev/null || { echo "[$drafter b$b] server died: $(grep -v server_args $log | grep -m1 -E 'Error|error:' | cut -c1-200)"; return 1; }
