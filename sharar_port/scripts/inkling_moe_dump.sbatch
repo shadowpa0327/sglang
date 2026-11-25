@@ -3,7 +3,8 @@
 # through each sharing setting (distinct experts a call reads, routing weight each token keeps). One GPU per
 # drafter x batch (DSpark / DFlash2 at 4 and 16 live requests), eager (CUDA graphs replay no Python, so no dump: decode and prefill graphs off), sharing
 # at the no-op 4:64:128 so the routing is the baseline's. Dumps: sharar_port/moe_dump/<drafter>_b<B>/.
-# Usage: sbatch inkling_moe_dump.sbatch   Env: MINUTES (15 of traffic), EVERY (dump every Nth forward, 20)
+# Usage: sbatch inkling_moe_dump.sbatch   Env: MINUTES (15 of traffic), EVERY (dump every Nth forward, 20), MEASURE
+# (drafter:batch pairs, default "dspark:4 dspark:16 dflash2:4 dflash2:16")
 #SBATCH -J ik-moe-dump
 #SBATCH -p beta_test
 #SBATCH --qos=test
@@ -40,6 +41,6 @@ measure() {  # measure <gpu> <drafter> <batch>
   kill -TERM -- -$pid 2>/dev/null; wait $pid 2>/dev/null
   echo "[$(date -Is)] $drafter b$b: $(ls $dir 2>/dev/null | wc -l) dump files, $(du -sh $dir 2>/dev/null | cut -f1); accept len $(grep -oE 'accept len: [0-9.]+' $log | awk '{s+=$3; n++} END {if (n) printf "%.2f (n=%d)", s/n, n}')"
 }
-measure 0 dspark 4 & measure 1 dspark 16 & measure 2 dflash2 4 & measure 3 dflash2 16 &
+g=0; for m in ${MEASURE:-dspark:4 dspark:16 dflash2:4 dflash2:16}; do measure $g ${m%%:*} ${m##*:} & g=$((g + 1)); done  # up to 4
 wait
 echo "[$(date -Is)] done"
