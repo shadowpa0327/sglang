@@ -826,7 +826,8 @@ def attach_fp8_trunk(model, keep: str | None = None, check: bool = False) -> dic
     """Swap the BF16 trunk projections (names matching FP8_TRUNK, unquantized) to Fp8TrunkMethod; `keep` (a regex on the
     module name) keeps some BF16. With `check`, each swapped projection is compared with its BF16 matmul on random inputs
     (fails above 10% relative error). The BF16 weights stay resident (nothing reads them once swapped)."""
-    from sglang.srt.layers.linear import LinearBase, UnquantizedLinearMethod
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
     swapped, kept, saved, worst = 0, 0, 0, 0.0
     for name, m in model.named_modules():
