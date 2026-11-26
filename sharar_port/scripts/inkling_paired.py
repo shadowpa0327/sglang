@@ -13,8 +13,10 @@ so a rerun reproduces the files exactly. Reads inkling_summarize.py's CSVs (run 
   tradeoff    every soft-rule setting's speedups per token, per answer and per correct answer (LiveCodeBench 192K, GPQA 120K)
   verbosity   output length against exact: total (with interval), median per problem, hidden reasoning vs visible answer,
               and the tail (answers past 100K tokens, capped answers, visible answers over 4K tokens)
+  greedy      greedy relaxed verification (inkling_greedy_sweep.sbatch): each K:M against the same drafter's exact run at the same
+              cap and thinking mode, on GSM8K and MMLU-Pro (one run each: greedy is deterministic), with acceptance and length
 
-Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|all] [OUT_DIR]   (needs numpy: the sglang-main env)
+Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|greedy|all] [OUT_DIR]   (needs numpy: the sglang-main env)
 Writes <name>.csv to OUT_DIR (default: runs_inkling/summary).
 """
 import csv
@@ -255,9 +257,59 @@ def verbosity():
     write("verbosity", out)
 
 
+def greedy():
+    G = f"{R}/sweep_greedy"
+    caps = {"nothink-c8k": 8192, "nothink": None, "think-medium": 32768}  # None: the tasks' own (640 / 4,096)
+    task_cap = {"gsm8k": 640, "mmlupro": 4096}
+    accept = {}
+    for line in open(f"{G}/accept.tsv"):
+        job, drafter, rule, mode, mean, n = line.rstrip("\n").split("\t")
+        if mean != "nan":
+            accept[(drafter, "exact" if rule == "exact" else "k{}m{}".format(*rule.split(":")), mode)] = float(mean)
+    runs = {}
+    for d in glob.glob(f"{G}/ik-*-greedy-*"):
+        m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|k\d+m[0-9.]+)-greedy-(nothink(?:-c\d+k)?|think-\w+)", os.path.basename(d))
+        if m:
+            runs[m.groups()] = d
+    rng, out = np.random.default_rng(0), []
+    for mode in caps:
+        for dr, Dr in (("dspark", "DSpark"), ("dflash2", "DFlash2")):
+            if (dr, "exact", mode) not in runs:
+                continue
+            acc_mode = mode.replace("-c8k", "")  # accept.tsv records the mode without the cap tag
+            for (d2, code, m2), path in sorted(runs.items()):
+                if d2 != dr or m2 != mode:
+                    continue
+                row = {"config": f"{Dr} {code} {mode}", "drafter": Dr, "rule": code, "mode": mode,
+                       "cap": caps[mode] or "task default", "accept_len": f"{accept.get((dr, code, acc_mode), float('nan')):.3f}"}
+                e_acc = accept.get((dr, "exact", acc_mode))
+                row["accept_gain_pct"] = f"{100 * (accept.get((dr, code, acc_mode), float('nan')) / e_acc - 1):.1f}" if e_acc else ""
+                complete = True
+                for task in ("gsm8k", "mmlupro"):
+                    load = lambda p: {x["index"]: x for f in glob.glob(f"{p}/{task}/s*.json") for x in json.load(open(f))["items"]}
+                    ex, r = load(runs[(dr, "exact", mode)]), load(path)
+                    q = sorted(set(ex) & set(r))
+                    complete &= bool(q) and len(q) == len(ex) == len(r)
+                    cap = caps[mode] or task_cap[task]
+                    capped = lambda x: bool(x.get("capped", (x.get("completion_tokens") or 0) >= cap - 1))
+                    d = np.array([float(r[k]["correct"]) - float(ex[k]["correct"]) for k in q])
+                    row[f"{task}_accuracy"] = f"{100 * np.mean([r[k]['correct'] for k in q]):.2f}" if q else ""
+                    if code == "exact" or not q:
+                        row.update({f"{task}_delta_pts": "0.00" if q else "", f"{task}_delta_lo": "", f"{task}_delta_hi": "", f"{task}_length_ratio": "1.000" if q else ""})
+                    else:
+                        b = [100 * d[rng.integers(0, len(d), len(d))].mean() for _ in range(3000)]
+                        row.update({f"{task}_delta_pts": f"{100 * d.mean():.2f}", f"{task}_delta_lo": f"{np.percentile(b, 2.5):.2f}",
+                                    f"{task}_delta_hi": f"{np.percentile(b, 97.5):.2f}",
+                                    f"{task}_length_ratio": f"{sum(r[k]['completion_tokens'] or 0 for k in q) / sum(ex[k]['completion_tokens'] or 0 for k in q):.3f}"})
+                    row[f"{task}_capped"] = sum(capped(r[k]) for k in q)
+                row["complete"] = complete
+                out.append(row)
+    write("greedy_paired", out)
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
-    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity}
+    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity, "greedy": greedy}
     os.makedirs(OUT, exist_ok=True)
     for name, fn in jobs.items():
         if which in (name, "all"):
