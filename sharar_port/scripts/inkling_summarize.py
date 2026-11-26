@@ -60,8 +60,8 @@ def soft_rule(code):
     m = re.fullmatch(r"u([0-9.]+)", code)
     if m:
         return "ungated (Hibana)", "", m.group(1)
-    m = re.fullmatch(r"k(\d+)m([0-9.]+)s([0-9.]+)", code)
-    return f"gated {m.group(1)}:{m.group(2)}", f"{m.group(1)}:{m.group(2)}", m.group(3)
+    m = re.fullmatch(r"([kw])(\d+)m([0-9.]+)s([0-9.]+)", code)  # k: the soft coin; w: the pre-softmax twist (sharar #373)
+    return f"{'gated' if m.group(1) == 'k' else 'twist'} {m.group(2)}:{m.group(3)}", f"{m.group(2)}:{m.group(3)}", m.group(4)
 
 
 runs = []
@@ -131,13 +131,13 @@ def relax_of(code):  # the RELAX string of a relax code
     m = re.fullmatch(r"u([0-9.]+)", code)
     if m:
         return f"1000000:inf:{m.group(1)}"
-    m = re.fullmatch(r"k(\d+)m([0-9.]+)s([0-9.]+)", code)
-    return f"{m.group(1)}:{m.group(2)}:{m.group(3)}"
+    m = re.fullmatch(r"([kw])(\d+)m([0-9.]+)s([0-9.]+)", code)
+    return f"{m.group(2)}:{m.group(3)}:{m.group(4)}" + ("+twist" if m.group(1) == "w" else "")
 
 
 ca = accept_combo()
 for d in sorted(x for sd in sweep_dirs("combo") for x in glob.glob(f"{sd}/ik-*-g*k-s[0-9]")):
-    m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|k\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))(-fp8)?-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
+    m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|[kw]\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))(-fp8)?-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
                      os.path.basename(d))
     drafter, rcode, mcode, keep, per, budget, fp8, task, cap_k, seed = m.groups()
     rule, gate, s_ = soft_rule(rcode)

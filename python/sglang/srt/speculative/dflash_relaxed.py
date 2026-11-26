@@ -18,6 +18,11 @@ the mode-sharpening an over-confident draft otherwise passes into the output. Sa
 coin * q < e^s * p, instead of always): the output law then satisfies P(x) <= e^s * p(x) for
 every token, s = 0 is exact sampling, and the rejection residual (p - q)+ needs no change.
 Unset (s = inf) is the forced accept.
+Sampled rows only: `"accept_twist": true` (server default SGLANG_DFLASH_RELAXED_TWIST=1) applies the same gate and s as a
+pre-softmax twist instead (sharar issue #373): at every verify position the target law becomes p' = softmax(z + s * 1[gate])
+(the gated tokens get e^s more weight, then renormalized; s = inf keeps only the gate), and the chain kernel verifies
+exactly against p' (accept min(1, p'/q), residual (p' - q)+, bonus from p'), so the output is p' whatever the drafter.
+Greedy rows of a twist request stay exact (the twist never moves the argmax); EAGLE / MTP chains run them exactly too.
 Server default: SGLANG_DFLASH_RELAXED_TOP_K / SGLANG_DFLASH_RELAXED_MARGIN / SGLANG_DFLASH_RELAXED_TOP
 (top-k <= 1 is exact). SGLANG_DFLASH_RELAXED_LOG=<path> appends one JSON line
 per verify step that relaxed-accepted a token (rank 0 only), and
@@ -42,11 +47,14 @@ _STATS_PATH = os.environ.get("SGLANG_DFLASH_RELAXED_STATS") or None
 _DEFAULT_TOP = os.environ.get("SGLANG_DFLASH_RELAXED_TOP", "1") != "0"
 # server default for accept_soft (inf: a plausible draft's coin is zeroed, the forced accept)
 _DEFAULT_SOFT = float(os.environ.get("SGLANG_DFLASH_RELAXED_SOFT", "inf"))
+# server default for accept_twist (1: the gate and s twist the target law before verification instead of the coins)
+_DEFAULT_TWIST = os.environ.get("SGLANG_DFLASH_RELAXED_TWIST", "0") == "1"
 
 
 def request_rules(reqs) -> Optional[tuple]:
-    """Per-row (top-k, margin, relax_code, repeat_veto_ngram, relax_top, accept_soft), or None when all rows are exact."""
-    ks, ms, code_ok, rep_n, top_ok, soft = [], [], [], [], [], []
+    """Per-row (top-k, margin, relax_code, repeat_veto_ngram, relax_top, accept_soft, accept_twist), or None when all rows
+    are exact."""
+    ks, ms, code_ok, rep_n, top_ok, soft, twist = [], [], [], [], [], [], []
     for r in reqs:
         cp = getattr(r.sampling_params, "custom_params", None) or {}
         ks.append(int(cp.get("accept_top_k", _DEFAULT_K)))
@@ -55,9 +63,10 @@ def request_rules(reqs) -> Optional[tuple]:
         rep_n.append(int(cp.get("repeat_veto_ngram", 0)))
         top_ok.append(bool(cp.get("relax_top", _DEFAULT_TOP)))
         soft.append(float(cp.get("accept_soft", _DEFAULT_SOFT)))
+        twist.append(bool(cp.get("accept_twist", _DEFAULT_TWIST)))
     if all(k <= 1 for k in ks):
         return None
-    return ks, ms, code_ok, rep_n, top_ok, soft
+    return ks, ms, code_ok, rep_n, top_ok, soft, twist
 
 
 def gates_active(rules) -> bool:
@@ -171,6 +180,8 @@ def apply_relaxed(target_predict: torch.Tensor, candidates: torch.Tensor,
     drafts = candidates[:, 1:]
     exact = drafts == target_predict[:, :-1]
     relaxed = relaxed_mask(logits, drafts, ks, ms) & ~exact
+    if len(rules) > 6 and any(rules[6]):  # a twist request's greedy rows stay exact: the twist never moves the argmax
+        relaxed &= ~torch.tensor(rules[6], device=dev, dtype=torch.bool).unsqueeze(1)
     if gate is not None and gates_active(rules):
         relaxed = gate.filter(reqs, rules, candidates, relaxed)
     target_predict[:, :-1] = torch.where(relaxed, drafts, target_predict[:, :-1])
@@ -181,6 +192,38 @@ def _coin_scale(rules, dev) -> torch.Tensor:
     """[b, 1] factor for a plausible draft's coin: e^-s (accept_soft s), 0 for the forced accept (s = inf)."""
     soft = rules[5] if len(rules) > 5 else [float("inf")] * len(rules[0])
     return torch.exp(-torch.tensor(soft, device=dev, dtype=torch.float32)).unsqueeze(1)
+
+
+def twist_target_probs(rules, target_probs: torch.Tensor) -> Optional[torch.Tensor]:
+    """The pre-softmax twist, in place on the twist rows of target_probs [b, n, V] (every verify position, the bonus one
+    too): the gated tokens (the filtered law's top k within margin nats of its top token) get e^s more weight and the law
+    is renormalized, p' = softmax(z + s * 1[gate]); s = inf keeps only the gate. Returns the [b] mask of twisted rows, or
+    None when no row twists. Tokens tied with the k-th are gated or not as topk picks them."""
+    if len(rules) < 7 or not any(rules[6]):
+        return None
+    dev = target_probs.device
+    rows = [i for i, (k, tw) in enumerate(zip(rules[0], rules[6])) if tw and k > 1]
+    if not rows:
+        return None
+    sel = torch.tensor(rows, device=dev, dtype=torch.int64)
+    kmax = max(rules[0][i] for i in rows)
+    k_r = torch.tensor([rules[0][i] for i in rows], device=dev, dtype=torch.int64)[:, None, None]
+    m_r = torch.tensor([rules[1][i] for i in rows], device=dev, dtype=torch.float32)[:, None, None]
+    s_r = torch.tensor([rules[5][i] if len(rules) > 5 else float("inf") for i in rows], device=dev, dtype=torch.float32)[:, None, None]
+    p = target_probs[sel].float()  # [r, n, V]
+    vals, idx = p.topk(kmax, dim=-1)
+    gap = torch.log(vals[..., :1].clamp_min(1e-30)) - torch.log(vals.clamp_min(1e-30))
+    gated = (vals > 0) & (torch.arange(kmax, device=dev) < k_r) & (gap <= m_r)
+    hard = torch.isinf(s_r)
+    w_gate = torch.where(hard, torch.ones_like(s_r), torch.exp(torch.where(hard, torch.zeros_like(s_r), s_r)))
+    w_rest = torch.where(hard, torch.zeros_like(s_r), torch.ones_like(s_r))
+    twisted = p * w_rest
+    twisted.scatter_(-1, idx, torch.where(gated, vals * w_gate, vals * w_rest))
+    twisted /= twisted.sum(-1, keepdim=True).clamp_min(1e-30)
+    target_probs[sel] = twisted.to(target_probs.dtype)
+    mask = torch.zeros(target_probs.shape[0], device=dev, dtype=torch.bool)
+    mask[sel] = True
+    return mask
 
 
 def force_plausible_coins(out: dict, candidates, target_probs, draft_probs, uniform_samples, gamma: int):
@@ -196,6 +239,7 @@ def force_plausible_coins(out: dict, candidates, target_probs, draft_probs, unif
     """
     ks_l, ms_l = out["rules"][0], out["rules"][1]
     dev = candidates.device
+    twisted = twist_target_probs(out["rules"], target_probs)  # p -> p' on twist rows; their coins stay exact below
     ks = torch.tensor(ks_l, device=dev, dtype=torch.int64)
     ms = torch.tensor(ms_l, device=dev, dtype=torch.float32)
     p = target_probs[:, :gamma].float()
@@ -206,6 +250,8 @@ def force_plausible_coins(out: dict, candidates, target_probs, draft_probs, unif
     rank = (p > p_y.unsqueeze(-1)).sum(-1)
     gap = torch.log(p_max.clamp_min(1e-30)) - torch.log(p_y.clamp_min(1e-30))
     plausible = (p_y > 0) & (rank < ks.unsqueeze(1)) & (gap <= ms.unsqueeze(1)) & (ks.unsqueeze(1) > 1)
+    if twisted is not None:
+        plausible = plausible & ~twisted.unsqueeze(1)
     reqs = out.get("reqs")
     if reqs is not None:
         top_ok = [bool((getattr(r.sampling_params, "custom_params", None) or {}).get("relax_top", _DEFAULT_TOP)) for r in reqs]
@@ -242,6 +288,8 @@ def relax_chain_coins(rules, candidates: torch.Tensor, target_probs: torch.Tenso
     rank = (p > p_y.unsqueeze(-1)).sum(-1)
     gap = torch.log(p_max.clamp_min(1e-30)) - torch.log(p_y.clamp_min(1e-30))
     plausible = (p_y > 0) & (rank < ks) & (gap <= ms) & (ks > 1)
+    if len(rules) > 6 and any(rules[6]):  # the twist is not implemented on these chains: its rows verify exactly
+        plausible = plausible & ~torch.tensor(rules[6], device=dev, dtype=torch.bool).unsqueeze(1)
     if reqs is not None:
         top_ok = [bool((getattr(r.sampling_params, "custom_params", None) or {}).get("relax_top", _DEFAULT_TOP)) for r in reqs]
         if not all(top_ok):
@@ -263,6 +311,8 @@ def rule_key(rules, i: int) -> str:
         key += "|no-top"
     if len(rules) > 5 and rules[5][i] != float("inf"):
         key += f"|soft{rules[5][i]:g}"
+    if len(rules) > 6 and rules[6][i]:
+        key += "|twist"
     if len(rules) > 2:
         if not rules[2][i]:
             key += "|code-exact"

@@ -6,6 +6,8 @@
 # acceptance is greedy-only); moe none or keep:per_request:budget. Sampling as Thinking Machines evaluates Inkling:
 # T 1.0 only, reasoning effort 0.99.
 # TRUNK=fp8 (job-wide): sharar's FP8 trunk on every unit's target (the attention projections), tags -fp8 after the moe code.
+# TWIST=1 (job-wide): a gated K:M:s is the pre-softmax twist (sharar #373: exact verification against softmax(z + s*1[gate]))
+# instead of the soft coin; relax code w<K>m<M>s<s>, accept.tsv relax K:M:s+twist.
 # Runs: runs_inkling/sweep_combo_<task>/ik-<drafter>-<relax code>-<moe code>[-fp8]-<task>-g<cap>k-s<seed>; acceptance per run:
 # sweep_combo_<task>/accept.tsv (job, drafter, relax, moe, seed, mean accept length, log lines, trunk).
 # Usage: TASK=lcb_v6_2408_2505 MAXTOK=262144 CTX=270336 sbatch inkling_combo_sweep.sbatch dspark/3:2.0:0.5/4:12:48/0 ...
@@ -27,14 +29,15 @@ MAXTOK=${MAXTOK:-262144}; CAPK=$((MAXTOK / 1024)); export CTX=${CTX:-270336}  # 
 [ $CTX -ge $((MAXTOK + 8192)) ] || { echo "context $CTX too small for max_tokens $MAXTOK plus a prompt"; exit 1; }
 OUT=$S/sharar_port/runs_inkling/sweep_combo_$TASK; mkdir -p $OUT
 TRUNK_ARM=${TRUNK:-bf16}; case $TRUNK_ARM in bf16|fp8) ;; *) echo "TRUNK=$TRUNK_ARM: bf16 or fp8"; exit 1 ;; esac
+TWIST_ARM=${TWIST:-0}; case $TWIST_ARM in 0|1) ;; *) echo "TWIST=$TWIST_ARM: 0 or 1"; exit 1 ;; esac
 Q=$LOGS/inkling_combo_queue_${SLURM_JOB_ID}; printf '%s\n' "$@" > $Q
-echo "[$(date -Is)] $(hostname) task $TASK max_tokens $MAXTOK context $CTX trunk $TRUNK_ARM: ${#@} units: $*"
+echo "[$(date -Is)] $(hostname) task $TASK max_tokens $MAXTOK context $CTX trunk $TRUNK_ARM twist $TWIST_ARM: ${#@} units: $*"
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
 
 relax_code() {  # exact | u<s> (ungated) | k<K>m<M>s<s> (gated)
   [ "$1" = exact ] && { echo exact; return; }
   local k m s; IFS=: read -r k m s <<< "$1"
-  [ "$k" = 1000000 ] && [ "$m" = inf ] && echo u$s || echo k${k}m${m}s$s
+  [ "$k" = 1000000 ] && [ "$m" = inf ] && echo u$s || echo $([ $TWIST_ARM = 1 ] && echo w || echo k)${k}m${m}s$s
 }
 
 run_unit() {  # run_unit <gpu> <drafter/relax/moe/seed>
@@ -51,20 +54,20 @@ run_unit() {  # run_unit <gpu> <drafter/relax/moe/seed>
   log=$LOGS/inkling_combo_server_${tag}_${SLURM_JOB_ID}.log
   rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
   echo "[$(date -Is)] gpu $g: $tag ($rev)"
-  (unset RELAX MOE TRUNK TRUNK_CHECK; export WT SPEC=$spec MAXRUN=16
-   [ $relax != exact ] && export RELAX=$relax; [ $moe != none ] && export MOE=$moe; [ $TRUNK_ARM = fp8 ] && export TRUNK=fp8
+  (unset RELAX MOE TRUNK TRUNK_CHECK TWIST; export WT SPEC=$spec MAXRUN=16
+   [ $relax != exact ] && export RELAX=$relax; [ $moe != none ] && export MOE=$moe; [ $TRUNK_ARM = fp8 ] && export TRUNK=fp8; [ $TWIST_ARM = 1 ] && [ $relax != exact ] && export TWIST=1
    exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra) > $log 2>&1 &
   pid=$!
   until [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/health)" = 200 ]; do
     kill -0 $pid 2>/dev/null || { echo "[gpu $g] $tag: server died: $(grep -v server_args $log | grep -m1 -E 'Error|error:' | cut -c1-200)"; return 1; }
     sleep 15; done
-  echo "[$(date -Is)] gpu $g: $tag ready: $(grep -m1 '^inkling_serve:' $log | grep -oE 'SGLANG_SHARAR_MOE=[^ ]+ RELAXED=[^ ]+') $(grep -m1 '^inkling_serve:' $log | grep -oE 'trunk=[^ ]+')"
+  echo "[$(date -Is)] gpu $g: $tag ready: $(grep -m1 '^inkling_serve:' $log | grep -oE 'SGLANG_SHARAR_MOE=[^ ]+ RELAXED=[^ ]+') $(grep -m1 '^inkling_serve:' $log | grep -oE 'trunk=[^ ]+ twist=[^ ]+')"
   (cd $S/sharar-eval && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run \
     --url http://127.0.0.1:$port --plain --model inkling-2-mini --label $tag --tasks $TASK --thinking --reasoning-effort xhigh \
     --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens $MAXTOK --concurrency 16 \
-    --engine "sglang $rev gb200 $spec tp1 relax=$relax moe=$moe trunk=$TRUNK_ARM batch=16" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
+    --engine "sglang $rev gb200 $spec tp1 relax=$relax$([ $TWIST_ARM = 1 ] && echo +twist) moe=$moe trunk=$TRUNK_ARM batch=16" --out $OUT/$tag) > $LOGS/eval_${tag}_${SLURM_JOB_ID}.log 2>&1
   echo "[$(date -Is)] gpu $g: $tag rc=$? $(tail -1 $LOGS/eval_${tag}_${SLURM_JOB_ID}.log | cut -c1-80)"
-  python3 - "$log" "$drafter" "$relax" "$moe" "$seed" "$SLURM_JOB_ID" "$TRUNK_ARM" >> $OUT/accept.tsv <<'EOF'
+  python3 - "$log" "$drafter" "$relax$([ $TWIST_ARM = 1 ] && [ $relax != exact ] && echo +twist)" "$moe" "$seed" "$SLURM_JOB_ID" "$TRUNK_ARM" >> $OUT/accept.tsv <<'EOF'
 import re, statistics, sys
 log, drafter, relax, moe, seed, job, trunk = sys.argv[1:]
 v = [float(x) for x in re.findall(r"accept len: ([0-9.]+)", open(log, errors="ignore").read())]
