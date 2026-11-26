@@ -1378,6 +1378,12 @@ class ModelRunner:
             info["moe"] = sharar_w3.attach_moe(self.model, experts, sharing, get_parallel().tp_size, get_parallel().tp_rank)
         if env("SGLANG_SHARAR_CAPTURE"):
             info["capture"] = sharar_w3.attach_capture(self.model, arch, env("SGLANG_SHARAR_CAPTURE"), get_parallel().tp_rank)
+        trunk = env("SGLANG_SHARAR_TRUNK", "bf16")
+        if trunk not in ("bf16", "fp8"):
+            raise ValueError(f"SGLANG_SHARAR_TRUNK={trunk}: bf16 or fp8")
+        if trunk == "fp8" and not self.is_draft_worker:  # the target's trunk only, as sharar's
+            info["trunk_fp8"] = sharar_w3.attach_fp8_trunk(
+                self.model, keep=env("SGLANG_SHARAR_TRUNK_KEEP_BF16") or None, check=env("SGLANG_SHARAR_TRUNK_CHECK") == "1")
         forward = self.model.forward
 
         @functools.wraps(forward)  # keeps the signature the runner inspects (pp_proxy_tensors)
@@ -1475,7 +1481,7 @@ class ModelRunner:
                         w = getattr(m, "weight", None)
                         f.write(f"{n}\t{type(m).__name__}\t{type(getattr(m, 'quant_method', None)).__name__}\t"
                                 f"{tuple(w.shape) if w is not None else ''}\t{w.dtype if w is not None else ''}\n")
-            if any(os.environ.get(k) for k in ("SGLANG_SHARAR_W3", "SGLANG_SHARAR_MOE", "SGLANG_SHARAR_CAPTURE")):
+            if any(os.environ.get(k) for k in ("SGLANG_SHARAR_W3", "SGLANG_SHARAR_MOE", "SGLANG_SHARAR_CAPTURE", "SGLANG_SHARAR_TRUNK")):
                 self._attach_sharar_w3()
 
         self.maybe_precompile_model_kernels_after_loading()

@@ -799,3 +799,58 @@ def _unfuse_gdn_in_proj(model) -> int:
             m._fused_in_proj_qkvz_width = 0
             n += 1
     return n
+
+
+# sharar's FP8 trunk (hibana TrunkLinear.from_bf16, precision "fp8"): a BF16 trunk projection becomes FP8 E4M3 at load with
+# one scale for the whole matrix (amax / 448), and each call quantizes its input with a dynamic per-tensor scale. Inkling-2's
+# trunk is its attention projections (the checkpoint's routed experts are already NVFP4; the router, embedding and LM head
+# stay BF16, as sharar keeps Flash-Next's head). Under tensor parallelism each rank scales its own shard (sharar scales the
+# whole matrix first); the sweeps run TP1.
+FP8_TRUNK = r"(^|\.)(qkvr|wo_ud)$"
+
+
+class Fp8TrunkMethod:
+    def __init__(self, layer):
+        w = layer.weight.data
+        self.scale = (w.float().abs().amax() / 448.0).clamp_min(1e-12).reshape(1).to(torch.float32)
+        # [K, N] view of the row-major [N, K] copy: the layout SGLang's FP8 linears hand to apply_fp8_linear
+        self.weight_t = (w.float() / self.scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).t()
+
+    def apply(self, layer, x, bias=None):
+        from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
+
+        return apply_fp8_linear(x, self.weight_t, self.scale, bias=bias)  # no input scale: dynamic, per tensor
+
+
+def attach_fp8_trunk(model, keep: str | None = None, check: bool = False) -> dict:
+    """Swap the BF16 trunk projections (names matching FP8_TRUNK, unquantized) to Fp8TrunkMethod; `keep` (a regex on the
+    module name) keeps some BF16. With `check`, each swapped projection is compared with its BF16 matmul on random inputs
+    (fails above 10% relative error). The BF16 weights stay resident (nothing reads them once swapped)."""
+    from sglang.srt.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    swapped, kept, saved, worst = 0, 0, 0, 0.0
+    for name, m in model.named_modules():
+        if not (isinstance(m, LinearBase) and type(m.quant_method) is UnquantizedLinearMethod and re.search(FP8_TRUNK, name)):
+            continue
+        if keep and re.search(keep, name):
+            kept += 1
+            continue
+        method = Fp8TrunkMethod(m)
+        if check:
+            g = torch.Generator(device=m.weight.device).manual_seed(0)
+            x = torch.randn(64, m.weight.shape[1], device=m.weight.device, dtype=m.weight.dtype, generator=g)
+            ref = torch.nn.functional.linear(x, m.weight, m.bias).float()
+            err = float((method.apply(m, x, m.bias).float() - ref).norm() / ref.norm().clamp_min(1e-12))
+            worst = max(worst, err)
+            if err > 0.1:
+                raise RuntimeError(f"FP8 trunk {name}: relative error {err:.3f} against BF16")
+        m.quant_method = method
+        swapped += 1
+        saved += m.weight.numel()  # bytes read per call drop from 2 to 1 per weight
+    if not swapped:
+        raise RuntimeError(f"SGLANG_SHARAR_TRUNK=fp8: no unquantized projection matches {FP8_TRUNK}")
+    info = {"fp8_projections": swapped, "kept_bf16": kept, "bytes_saved_per_call_set": saved}
+    if check:
+        info["worst_rel_error"] = round(worst, 4)
+    logger.info("sharar FP8 trunk: %s", info)
+    return info

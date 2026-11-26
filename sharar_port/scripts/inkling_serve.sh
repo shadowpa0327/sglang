@@ -4,15 +4,18 @@
 # single-GPU DSpark recipe; TP4: its GB300 recipe). Env: SPEC (DSPARK default, none: plain decode), CTX (131072),
 # MAXRUN (16), MODEL_DIR (default: the cached snapshot), WT (the sglang tree to run; default sglang-main, ahead of the
 # env's editable install), MOE (expert sharing keep:per_request:budget), RELAX (relaxed acceptance top-k:margin[:soft s];
-# k huge and margin inf with s: the soft rule on every draft).
+# k huge and margin inf with s: the soft rule on every draft), TRUNK (fp8: sharar's FP8 trunk, the target's attention
+# projections; TRUNK_CHECK=1 compares each with BF16 at attach).
 S=/ddn/scratch/cornell/cchang
 WT=${WT:-$S/sglang-main}
 ENV=$S/envs/sglang-main
 gpus=$1; port=$2; shift 2
 export HF_HOME=$S/hf_home HF_HUB_OFFLINE=1 SGLANG_RUST_BUILD_MODE=never PYTHONPATH=$WT/python${PYTHONPATH:+:$PYTHONPATH}
 # only what this run asks for: nothing inherited from the submitting shell
-unset SGLANG_SHARAR_MOE SGLANG_DFLASH_RELAXED_TOP_K SGLANG_DFLASH_RELAXED_MARGIN SGLANG_DFLASH_RELAXED_SOFT
+unset SGLANG_SHARAR_MOE SGLANG_DFLASH_RELAXED_TOP_K SGLANG_DFLASH_RELAXED_MARGIN SGLANG_DFLASH_RELAXED_SOFT SGLANG_SHARAR_TRUNK SGLANG_SHARAR_TRUNK_CHECK
 [ -n "$MOE" ] && export SGLANG_SHARAR_MOE=$MOE
+[ -n "$TRUNK" ] && export SGLANG_SHARAR_TRUNK=$TRUNK
+[ -n "$TRUNK_CHECK" ] && export SGLANG_SHARAR_TRUNK_CHECK=$TRUNK_CHECK
 if [ -n "$RELAX" ]; then IFS=: read -r rk rm rs <<< "$RELAX"
   export SGLANG_DFLASH_RELAXED_TOP_K=$rk SGLANG_DFLASH_RELAXED_MARGIN=$rm; [ -n "$rs" ] && export SGLANG_DFLASH_RELAXED_SOFT=$rs; fi
 export XDG_CACHE_HOME=$S/cache TRITON_CACHE_DIR=$S/triton_cache TORCH_EXTENSIONS_DIR=$S/torch_extensions
@@ -29,7 +32,7 @@ SPEC_ARGS=(--speculative-algorithm ${SPEC:-DSPARK})
 [ $TP -gt 1 ] && EXTRA_TP=(--ep $TP --bf16-gemm-backend torch) || EXTRA_TP=()
 # expert sharing: a decode / verify graph for every batch size, so no padded rows join a call's expert set
 GRAPH_BS=(); [ -n "$MOE" ] && [[ " $* " != *" --disable-decode-cuda-graph "* ]] && GRAPH_BS=(--cuda-graph-bs-decode $(seq 1 ${MAXRUN:-16}))
-echo "inkling_serve: WT=$WT SPEC=${SPEC:-DSPARK} SGLANG_SHARAR_MOE=${SGLANG_SHARAR_MOE:-unset} RELAXED=${SGLANG_DFLASH_RELAXED_TOP_K:-unset}:${SGLANG_DFLASH_RELAXED_MARGIN:-unset}:${SGLANG_DFLASH_RELAXED_SOFT:-unset} graph_bs=${GRAPH_BS[*]:-default}"
+echo "inkling_serve: WT=$WT SPEC=${SPEC:-DSPARK} SGLANG_SHARAR_MOE=${SGLANG_SHARAR_MOE:-unset} RELAXED=${SGLANG_DFLASH_RELAXED_TOP_K:-unset}:${SGLANG_DFLASH_RELAXED_MARGIN:-unset}:${SGLANG_DFLASH_RELAXED_SOFT:-unset} graph_bs=${GRAPH_BS[*]:-default} trunk=${SGLANG_SHARAR_TRUNK:-bf16}"
 CUDA_VISIBLE_DEVICES=$gpus exec $ENV/bin/python -m sglang.launch_server --model-path "$MODEL_DIR" \
   --tp $TP "${EXTRA_TP[@]}" --attention-backend fa4 --dtype bfloat16 --page-size 128 "${SPEC_ARGS[@]}" \
   --context-length ${CTX:-131072} --max-running-requests ${MAXRUN:-16} --grammar-backend xgrammar \
