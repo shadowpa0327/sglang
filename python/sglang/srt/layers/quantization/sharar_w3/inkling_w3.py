@@ -17,9 +17,11 @@ GATE_CAP, UP_CAP = 4.0, 25.0
 
 
 def fc1_rows(device=None) -> torch.Tensor:
-    """Indices into the checkpoint's gate_up rows ([gate; up]) giving the kernel's fc1 order ([up; gate] in blocks)."""
+    """Indices into the checkpoint's w13 rows giving the kernel's fc1 order ([up; gate] in `fc1_order` blocks). The
+    checkpoint interleaves them: row 2j is gate j, row 2j + 1 is up j (HF de-interleaves on load, `Interleave(dim=1)`)."""
     order = w3_moe.fc1_order(INTER, device)            # indices into [up; gate]
-    up_gate_to_ckpt = torch.cat([torch.arange(INTER, 2 * INTER, device=device), torch.arange(INTER, device=device)])
+    j = torch.arange(INTER, device=device)
+    up_gate_to_ckpt = torch.cat([2 * j + 1, 2 * j])
     return up_gate_to_ckpt[order]
 
 
@@ -35,7 +37,7 @@ def experts_from_codes(fc1: w3.W3Weight, fc2: w3.W3Weight, experts: int = EXPERT
 
 @torch.no_grad()
 def pack_nearest(w13: torch.Tensor, w2: torch.Tensor, codebook="lloyd") -> w3_moe.W3Experts:
-    """float [E, 2I, H] (checkpoint rows) and [E, H, I] -> W3Experts by nearest rounding (tests and baselines)."""
+    """float [E, 2I, H] (checkpoint rows, gate / up interleaved) and [E, H, I] -> W3Experts by nearest rounding."""
     e = w13.shape[0]
     perm = fc1_rows(w13.device)
     a = w3.pack(w13[:, perm].reshape(e * 2 * INTER, HIDDEN).float(), codebook, fit_scales=True)
@@ -70,8 +72,8 @@ def bf16_reference(w13: torch.Tensor, w2: torch.Tensor, x, ids, weights) -> torc
     for r in range(x.shape[0]):
         for k in range(ids.shape[1]):
             e = int(ids[r, k])
-            gu = x[r:r + 1].float() @ w13[e].float().T
-            h = act(gu[:, :INTER], gu[:, INTER:]).to(torch.bfloat16).float()
+            gu = x[r:r + 1].float() @ w13[e].float().T  # checkpoint rows: gate 2j, up 2j + 1
+            h = act(gu[:, 0::2], gu[:, 1::2]).to(torch.bfloat16).float()
             out[r] += float(weights[r, k]) * (h @ w2[e].float().T)[0]
     return out.to(torch.bfloat16)
 
@@ -100,8 +102,7 @@ class W3InklingExperts(torch.nn.Module):
         from sglang.srt.layers.quantization.sharar_w3 import attach as at
         if x.shape[0] == 0:
             return x
-        if not combine:
-            raise RuntimeError("Inkling W3 experts: combine=False (TP > 1) is not supported")
+        # combine=False (the decoder's routed epilogue) takes combined rows too: it wraps a tensor as RoutedOutput(rows, None, 0)
         at._note("3-bit routed experts (Inkling)")
         return w3_moe.w3_moe(self.w3, x.contiguous(), ids.to(torch.int32), weights.float())
 
@@ -169,11 +170,30 @@ def attach(model, directory: str, revision: str | None = None, attention: bool =
             fc1, fc2 = _load_w3(ckpt, f"layers.{i}.experts.w13", device), _load_w3(ckpt, f"layers.{i}.experts.w2", device)
             ex = w3_moe.W3Experts.from_stacked(fc1, fc2, EXPERTS)
             new = W3InklingExperts(ex)
+            if os.environ.get("SGLANG_SHARAR_W3_DEBUG") == "1" and i in (0, 20):
+                g = torch.Generator(device=device).manual_seed(7)
+                x = torch.randn(4, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
+                outs_new, outs_base = [], []
+                for e in range(EXPERTS):
+                    ids_e = ((torch.arange(8, device=device) + e) % EXPERTS).int()[None].repeat(4, 1)
+                    w_e = torch.zeros(4, 8, device=device); w_e[:, 0] = 1.0
+                    outs_new.append(new(x, w_e, ids_e).float().flatten())
+                    outs_base.append(module.experts(x, w_e, ids_e.to(torch.int32)).float().flatten())
+                A = torch.nn.functional.normalize(torch.stack(outs_new), dim=1)
+                B = torch.nn.functional.normalize(torch.stack(outs_base), dim=1)
+                C = A @ B.T
+                log.info("debug layer %d: diag cos mean %.4f, best match of new e -> base %s (cos %s)", i, C.diagonal().mean().item(),
+                         C.argmax(1)[:16].tolist(), [round(v, 3) for v in C.max(1).values[:16].tolist()])
+                wts, ids = module.gate(x)
+                log.info("debug gate: ids %s %s weights %s sum %s", ids.dtype, ids[0].tolist(), [round(v, 3) for v in wts[0].float().tolist()], wts.float().sum(-1).tolist())
             if check:
                 g = torch.Generator(device=device).manual_seed(1234 + i)
                 x = torch.randn(16, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
                 wts, ids = module.gate(x)
-                checks.append((f"{name}.experts", _rel(new(x, wts, ids), module.experts(x, wts, ids))))
+                a_, b_ = new(x, wts, ids), module.experts(x, wts, ids)
+                checks.append((f"{name}.experts", _rel(a_, b_)))
+                log.info("check %s: rel %.4f norm ratio %.4f cos %.4f", name, checks[-1][1], (a_.float().norm() / b_.float().norm()).item(),
+                         torch.nn.functional.cosine_similarity(a_.float().flatten(), b_.float().flatten(), 0).item())
             module.experts = new  # the NVFP4 / MXFP8 experts (and their Marlin copies) are freed with the old module
             used.update({f"layers.{i}.experts.w13", f"layers.{i}.experts.w2"})
             n_exp += 1
@@ -196,6 +216,7 @@ def attach(model, directory: str, revision: str | None = None, attention: bool =
                 xo = torch.randn(8, o.in_features, device=device, dtype=torch.bfloat16, generator=g)
                 checks.append((f"{name}.qkvr", _rel(m_q.apply(qkvr, x), qkvr.quant_method.apply(qkvr, x))))
                 checks.append((f"{name}.wo_ud", _rel(m_o.apply(wo, xo), wo.quant_method.apply(wo, xo))))
+                log.info("check %s: qkvr %.4f wo %.4f", name, checks[-2][1], checks[-1][1])
             qkvr.quant_method, wo.quant_method = m_q, m_o
             used.update({f"layers.{i}.attn.qkvg", f"layers.{i}.attn.o"})
             n_attn += 1
