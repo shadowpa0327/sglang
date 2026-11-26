@@ -812,14 +812,25 @@ FP8_TRUNK = r"(^|\.)(qkvr|wo_ud)$"
 class Fp8TrunkMethod:
     def __init__(self, layer):
         w = layer.weight.data
+        self.n, k = w.shape
         self.scale = (w.float().abs().amax() / 448.0).clamp_min(1e-12).reshape(1).to(torch.float32)
-        # [K, N] view of the row-major [N, K] copy: the layout SGLang's FP8 linears hand to apply_fp8_linear
-        self.weight_t = (w.float() / self.scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).t()
+        q = (w.float() / self.scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        # FP8 GEMMs need both dimensions divisible by 16 (Inkling-2's qkvr is 8600 wide): zero rows / columns here, the
+        # input padded and the output sliced back per call (zero bytes are +0.0 in E4M3)
+        self.pad_k, pad_n = -k % 16, -self.n % 16
+        if self.pad_k or pad_n:
+            q = torch.nn.functional.pad(q.view(torch.uint8), (0, self.pad_k, 0, pad_n)).view(torch.float8_e4m3fn)
+        self.weight_t = q.t()  # [K, N] view of the row-major [N, K] copy: the layout apply_fp8_linear takes
 
     def apply(self, layer, x, bias=None):
         from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear
 
-        return apply_fp8_linear(x, self.weight_t, self.scale, bias=bias)  # no input scale: dynamic, per tensor
+        if self.pad_k:
+            x = torch.nn.functional.pad(x, (0, self.pad_k))
+        y = apply_fp8_linear(x, self.weight_t, self.scale)  # no input scale: dynamic, per tensor
+        if y.shape[-1] != self.n:
+            y = y[..., : self.n].contiguous()  # packed rows, as the BF16 output the attention kernels read
+        return y if bias is None else y + bias
 
 
 def attach_fp8_trunk(model, keep: str | None = None, check: bool = False) -> dict:
