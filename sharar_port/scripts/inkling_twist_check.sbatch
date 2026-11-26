@@ -16,6 +16,9 @@ WT=$S/sglang-inkling-moe
 LOGS=$HOME/sglang/sharar_port/logs
 DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
 OUT=$S/sharar_port/twist_check_$SLURM_JOB_ID; mkdir -p $OUT
+ENV=$S/envs/sglang-main  # the serve script's toolchain: the GPU tests JIT-build kernels too (ninja, nvcc)
+export CUDA_HOME=$ENV/lib/python3.12/site-packages/nvidia/cu13 XDG_CACHE_HOME=$S/cache TRITON_CACHE_DIR=$S/triton_cache TORCH_EXTENSIONS_DIR=$S/torch_extensions
+export PATH=$ENV/bin:$CUDA_HOME/bin:$PATH
 echo "[$(date -Is)] $(hostname) $(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
 rc=0
 for t in test_relaxed_soft.py test_relaxed_twist.py; do
