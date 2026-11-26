@@ -17,8 +17,11 @@ so a rerun reproduces the files exactly. Reads inkling_summarize.py's CSVs (run 
               cap and thinking mode, on GSM8K and MMLU-Pro (one run each: greedy is deterministic), with acceptance and length
   fp8         sharar's FP8 trunk (combined sweep, TRUNK=fp8): FP8 alone and FP8 + 3:2.0 s0.25 + sharing 4:12:48, each against
               exact and against its BF16 twin (exact; the BF16 stack), LiveCodeBench at 256K and GPQA at 120K
+  twist       the pre-softmax twist (sharar #373; combined sweep, TWIST=1) against the soft coin at the same gates on GPQA at
+              120K: each against its own build's exact arm (the twist: the combined sweep's; the coin: the soft sweep's), with
+              acceptance, length and the estimated speedup per answer
 
-Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|greedy|fp8|all] [OUT_DIR]   (needs numpy: the sglang-main env)
+Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|greedy|fp8|twist|all] [OUT_DIR]   (needs numpy: the sglang-main env)
 Writes <name>.csv to OUT_DIR (default: runs_inkling/summary).
 """
 import csv
@@ -340,9 +343,60 @@ def fp8():
     write("fp8_paired", out)
 
 
+def twist():
+    runs = [r for r in csv.DictReader(open(f"{R}/summary/inkling_runs.csv")) if r["task"] == "gpqa" and r["cap_k"] == "120" and r["complete"] == "True"]
+
+    def arm(sweeps, d, setting):  # {problem id: [correct per run]}, {problem id: [tokens per run]}, capped items, runs, accept lens
+        acc, tok, cap, n, al = {}, {}, [], 0, []
+        for r in runs:
+            if r["sweep"] in sweeps and r["drafter"] == d and r["setting"] == setting:
+                n += 1
+                al.append(float(r["accept_len"]))
+                for f in glob.glob(f"{r['dir']}/gpqa/s*.json"):
+                    for x in json.load(open(f))["items"]:
+                        acc.setdefault(x["id"], []).append(float(x["correct"]))
+                        tok.setdefault(x["id"], []).append(x["completion_tokens"])
+                        cap.append(bool(x.get("capped")))
+        return acc, tok, cap, n, al
+    rules = [("twist", ("combo",), "w", ("1", "2", "4")), ("soft coin", ("soft rule", "baseline"), "k", ("0.25", "0.5", "1.0", "2.0"))]
+    rng, out = np.random.default_rng(0), []
+    for d in ("DSpark", "DFlash2"):
+        for rule, sweeps, letter, ss in rules:
+            ea, et, ec, en, eal = arm(sweeps, d, "exact")
+            if en != 3:
+                continue
+            for gate in ("3:2.0", "2:1.0"):
+                k, m = gate.split(":")
+                for s in ss:
+                    aa, at, ac, an, aal = arm(sweeps, d, f"{letter}{k}m{m}s{s}")
+                    if an == 0:
+                        continue
+                    q = sorted(set(ea) & set(aa))
+                    assert len(q) == N["gpqa"] == len(ea) == len(aa), (d, rule, gate, s, len(q))
+                    A_e = np.array([np.mean(ea[i]) for i in q]); A_a = np.array([np.mean(aa[i]) for i in q])
+                    T_e = np.array([np.mean(et[i]) for i in q]); T_a = np.array([np.mean(at[i]) for i in q])
+                    tokr = np.mean(aal) / np.mean(eal)
+
+                    def stats(ix):
+                        lr = T_a[ix].sum() / T_e[ix].sum()
+                        return 100 * (A_a[ix].mean() - A_e[ix].mean()), lr, tokr / lr
+                    p = stats(np.arange(len(q)))
+                    boot = np.array([stats(rng.integers(0, len(q), len(q))) for _ in range(4000)])
+                    lo, hi = np.percentile(boot, 2.5, axis=0), np.percentile(boot, 97.5, axis=0)
+                    out.append({"config": f"gpqa {d} {rule} {gate} s{s}", "task": "gpqa", "cap_k": 120, "drafter": d, "rule": rule, "gate": gate,
+                                "s": s, "runs": an, "exact_runs": en, "accept_len": f"{np.mean(aal):.3f}", "exact_accept_len": f"{np.mean(eal):.3f}",
+                                "speedup_per_token": f"{tokr:.3f}", "acc_diff_pts": f"{p[0]:.2f}", "acc_lo": f"{lo[0]:.2f}", "acc_hi": f"{hi[0]:.2f}",
+                                "accuracy": f"{100 * A_a.mean():.2f}", "exact_accuracy": f"{100 * A_e.mean():.2f}",
+                                "length_ratio": f"{p[1]:.3f}", "length_lo": f"{lo[1]:.3f}", "length_hi": f"{hi[1]:.3f}",
+                                "speedup_per_answer": f"{p[2]:.3f}", "answer_lo": f"{lo[2]:.3f}", "answer_hi": f"{hi[2]:.3f}",
+                                "capped_pct": f"{100 * np.mean(ac):.2f}", "exact_capped_pct": f"{100 * np.mean(ec):.2f}"})
+    write("twist_paired", out)
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
-    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity, "greedy": greedy, "fp8": fp8}
+    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity, "greedy": greedy, "fp8": fp8,
+            "twist": twist}
     os.makedirs(OUT, exist_ok=True)
     for name, fn in jobs.items():
         if which in (name, "all"):
