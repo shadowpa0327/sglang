@@ -1,0 +1,64 @@
+% Gated soft acceptance for speculative decoding (sampled requests).
+% Preamble: \usepackage{amsmath,amssymb,amsthm,algorithm,algpseudocode}  and  \newtheorem{proposition}{Proposition}
+\newcommand{\Gate}{\mathcal{G}_{K,M}}
+
+\paragraph{Setting.}
+At one draft position let $p$ be the target model's next-token distribution (after temperature) and $q$ the drafter's
+distribution, from which the draft token $y \sim q$ was sampled. Exact speculative sampling accepts $y$ with probability
+$\min\{1, p(y)/q(y)\}$ and, at a rejection, samples from the residual
+$r(z) = (p(z) - q(z))_+ \big/ \sum_v (p(v) - q(v))_+$; the emitted token is then distributed exactly as $p$.
+
+\paragraph{The gate.}
+With $\operatorname{rank}_p(y) = \lvert\{v : p(v) > p(y)\}\rvert$ and $p_{\max} = \max_v p(v)$,
+\begin{equation}
+  \Gate(p) = \bigl\{\, y \;:\; p(y) > 0,\ \operatorname{rank}_p(y) < K,\ \log p_{\max} - \log p(y) \le M \,\bigr\}.
+\end{equation}
+We use $K = 3$ and $M = 2.0$ nats. The ungated rule takes $\Gate(p) = \{y : p(y) > 0\}$.
+
+\paragraph{Gated soft acceptance.}
+For softness $s \ge 0$ let $s_y = s \cdot \mathbb{1}[\,y \in \Gate(p)\,]$. Draw $u \sim \mathcal{U}(0,1)$ and accept $y$ iff
+\begin{equation}
+  u\, q(y) < e^{s_y}\, p(y),
+  \qquad\text{that is, with probability}\qquad
+  a(y) = \min\Bigl\{1,\; e^{s_y}\, \frac{p(y)}{q(y)}\Bigr\}.
+\end{equation}
+At the first rejection the replacement is drawn from $r$ with an independent uniform. $s = 0$ is exact verification.
+
+\begin{proposition}
+Let $\pi$ be the distribution of the token emitted at a position. Then
+(i) $\pi$ is a probability distribution;
+(ii) $\pi(y) \le e^{s} p(y)$ for $y \in \Gate(p)$, and $\pi(y) \le p(y)$ for $y \notin \Gate(p)$;
+(iii) $\mathrm{TV}(\pi, p) = \sum_v \min\{q(v), e^{s_v} p(v)\} - \sum_v \min\{q(v), p(v)\}$, the gain in acceptance
+probability over exact verification.
+\end{proposition}
+
+\begin{proof}
+Let $A = \sum_v \min\{q(v), e^{s_v} p(v)\}$, $c = 1 - A$ and $Z = \sum_v (p(v) - q(v))_+ = 1 - \sum_v \min\{q(v), p(v)\}$.
+Then $\pi(y) = \min\{q(y), e^{s_y} p(y)\} + c\, r(y)$ (with $c\, r \equiv 0$ when $Z = 0$), which is non-negative and sums to
+$A + c = 1$. Since $A \ge \sum_v \min\{q(v), p(v)\}$, we have $c \le Z$. If $q(y) \le p(y)$, then
+$\pi(y) = q(y) + \tfrac{c}{Z}\,(p(y) - q(y)) \le p(y)$. If $q(y) > p(y)$, then $r(y) = 0$ and
+$\pi(y) = \min\{q(y), e^{s_y} p(y)\} \in [\,p(y),\, e^{s_y} p(y)\,]$, which gives (ii). For (iii), only tokens with
+$q > p$ gain mass, so
+$\mathrm{TV}(\pi, p) = \sum_{v:\, q(v) > p(v)} \bigl(\min\{q(v), e^{s_v} p(v)\} - p(v)\bigr)
+ = \sum_v \bigl(\min\{q(v), e^{s_v} p(v)\} - \min\{q(v), p(v)\}\bigr)$,
+because the two minima agree whenever $q(v) \le p(v)$.
+\end{proof}
+
+\begin{algorithm}[t]
+\caption{Gated soft verification of one draft chain}
+\label{alg:gated-soft}
+\begin{algorithmic}[1]
+\Require drafts $y_1, \dots, y_\gamma$ with drafter distributions $q_1, \dots, q_\gamma$; target distributions
+  $p_1, \dots, p_{\gamma+1}$ from one verify forward; gate $(K, M)$; softness $s$
+\For{$j = 1, \dots, \gamma$}
+  \State $s_j \gets s \cdot \mathbb{1}[\,y_j \in \mathcal{G}_{K,M}(p_j)\,]$
+  \State draw $u_j \sim \mathcal{U}(0,1)$
+  \If{$u_j\, q_j(y_j) < e^{s_j}\, p_j(y_j)$}
+    \State accept $y_j$ \Comment{go on to the next draft}
+  \Else
+    \State \Return $y_1, \dots, y_{j-1}$ and $z \sim (p_j - q_j)_+ \,/\, \lVert (p_j - q_j)_+ \rVert_1$
+  \EndIf
+\EndFor
+\State \Return $y_1, \dots, y_\gamma$ and $z \sim p_{\gamma+1}$ \Comment{bonus token}
+\end{algorithmic}
+\end{algorithm}
