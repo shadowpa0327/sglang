@@ -22,10 +22,11 @@ WT=$S/sglang-inkling-moe
 LOGS=$HOME/sglang/sharar_port/logs
 DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
 THINK_MAXTOK=${THINK_MAXTOK:-32768}
+NOTHINK_MAXTOK=${NOTHINK_MAXTOK:-}  # nothink output cap for both tasks (unset: the tasks' own, 640 / 4,096); tags -c<cap/1024>k
 EVAL=${EVAL:-$S/sharar-eval-effort}  # sharar-eval branch effort-none: --reasoning-effort none
 OUT=$S/sharar_port/runs_inkling/sweep_greedy; mkdir -p $OUT
 Q=$LOGS/inkling_greedy_queue_${SLURM_JOB_ID}; printf '%s\n' "$@" > $Q
-echo "[$(date -Is)] $(hostname) greedy gsm8k,mmlupro: ${#@} units: $*"
+echo "[$(date -Is)] $(hostname) greedy gsm8k,mmlupro, nothink cap ${NOTHINK_MAXTOK:-task defaults}: ${#@} units: $*"
 nvidia-smi --query-gpu=index,memory.used --format=csv,noheader
 
 run_unit() {  # run_unit <gpu> <drafter/rule/mode>
@@ -38,11 +39,11 @@ run_unit() {  # run_unit <gpu> <drafter/rule/mode>
   esac
   case $rule in exact) code=exact ;; *:*) code=k${rule%%:*}m${rule##*:} ;; *) echo "[gpu $g] $2: rule must be exact or K:M"; return 1 ;; esac
   case $mode in
-    nothink) think=(--reasoning-effort none) ;;
+    nothink) think=(--reasoning-effort none ${NOTHINK_MAXTOK:+--max-tokens $NOTHINK_MAXTOK}) ;;
     think-low|think-medium|think-xhigh) think=(--thinking --reasoning-effort ${mode#think-} --max-tokens $THINK_MAXTOK) ;;
     *) echo "[gpu $g] $2: mode must be nothink or think-<low|medium|xhigh>"; return 1 ;;
   esac
-  tag=ik-$drafter-$code-greedy-$mode
+  tag=ik-$drafter-$code-greedy-$mode$([ $mode = nothink ] && [ -n "$NOTHINK_MAXTOK" ] && echo -c$((NOTHINK_MAXTOK / 1024))k)
   log=$LOGS/inkling_greedy_server_${tag}_${SLURM_JOB_ID}.log
   rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
   echo "[$(date -Is)] gpu $g: $tag ($rev)"
