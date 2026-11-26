@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Union
@@ -747,6 +748,17 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        # Research port: sharar's 3-bit (W3) experts and attention copies for Inkling-2-Mini (SGLANG_SHARAR_W3=<dir>),
+        # after the weights load and before the KV cache is sized and the graphs are captured.
+        if os.environ.get("SGLANG_SHARAR_W3") and not self.is_draft_worker:
+            from sglang.srt.layers.quantization.sharar_w3 import inkling_w3
+
+            inkling_w3.attach(
+                self.model,
+                os.environ["SGLANG_SHARAR_W3"],
+                attention=os.environ.get("SGLANG_SHARAR_W3_ATTN", "1") == "1",
+                experts=os.environ.get("SGLANG_SHARAR_W3_EXPERTS", "1") == "1",
+            )
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config

@@ -74,3 +74,160 @@ def bf16_reference(w13: torch.Tensor, w2: torch.Tensor, x, ids, weights) -> torc
             h = act(gu[:, :INTER], gu[:, INTER:]).to(torch.bfloat16).float()
             out[r] += float(weights[r, k]) * (h @ w2[e].float().T)[0]
     return out.to(torch.bfloat16)
+
+
+# ------------------------------------------------------------------ serving: attach a W3 checkpoint to SGLang's Inkling2
+
+QKVG_ROWS = 8192  # q 3072 | k 1024 | v 1024 | gate 3072 (the checkpoint's attn.qkvg)
+Q, K_, V_, R, G, S = 3072, 1024, 1024, 384, 3072, 24  # SGLang's qkvr segments (+ pad to a multiple of 8)
+
+
+class W3InklingExperts(torch.nn.Module):
+    """Replaces Inkling2Experts: every call (any row count) runs the 3-bit experts, as sharar serves its W3 experts;
+    the NVFP4 / MXFP8 experts are released."""
+
+    def __init__(self, experts: w3_moe.W3Experts):
+        super().__init__()
+        self.w3 = experts
+
+    def mega_local_input_rows(self, tokens):
+        return None
+
+    def _forward_mega(self, *args, **kwargs):
+        raise RuntimeError("Inkling W3 experts: the MegaMoE path is not supported")
+
+    def forward(self, x, weights, ids, combine=True):
+        from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        if x.shape[0] == 0:
+            return x
+        if not combine:
+            raise RuntimeError("Inkling W3 experts: combine=False (TP > 1) is not supported")
+        at._note("3-bit routed experts (Inkling)")
+        return w3_moe.w3_moe(self.w3, x.contiguous(), ids.to(torch.int32), weights.float())
+
+
+class W3QKVRMethod:
+    """Wraps qkvr's quant method: decode / verify calls (or at most `rows` rows) compute q|k|v|gate from the 3-bit copy
+    and the relative-position and sink rows from the BF16 weight, in SGLang's segment order."""
+
+    def __init__(self, base, qkvg: w3.W3Weight, keep: torch.Tensor, rows: int = 128):
+        self.base, self.w3, self.keep, self.rows = base, qkvg, keep, rows  # keep: [R + S + pad, K] bf16 rows
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def apply(self, layer, x, bias=None, *args, **kwargs):
+        from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        m = x.numel() // x.shape[-1]
+        if x.dtype == torch.bfloat16 and m > 0 and (at._ACTIVE or m <= self.rows):
+            at._note("3-bit qkvr (Inkling)")
+            x2 = x.reshape(-1, x.shape[-1]).contiguous()
+            a = torch.cat([w3.w3_linear(x2[i:i + w3.MAX_ROWS], self.w3) for i in range(0, m, w3.MAX_ROWS)]) \
+                if m > w3.MAX_ROWS else w3.w3_linear(x2, self.w3)
+            b = F.linear(x2, self.keep)
+            y = torch.cat([a[:, :Q + K_ + V_], b[:, :R], a[:, Q + K_ + V_:], b[:, R:]], dim=-1)
+            y = y.view(*x.shape[:-1], y.shape[-1])
+            return y + bias if bias is not None else y
+        return self.base.apply(layer, x, bias, *args, **kwargs)
+
+
+def _load_w3(ckpt, name, device) -> w3.W3Weight:
+    t, cb = ckpt.load(name)
+    levels = w3._codebook(cb)
+    e = ckpt.weights[name]
+    return w3.W3Weight(*(t[k].contiguous().to(device) for k in ("planes", "scales", "row_scale")),
+                       e["out_features"], e["in_features"], levels, w3.lut_of(levels))
+
+
+@torch.no_grad()
+def _rel(a, b) -> float:
+    return ((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30)).item()
+
+
+@torch.no_grad()
+def attach(model, directory: str, revision: str | None = None, attention: bool = True, experts: bool = True) -> dict:
+    """Attach the checkpoint's 3-bit experts (every call) and attention copies (decode / verify, or <= 128 rows) to
+    SGLang's Inkling2 model; wrap its forward so decode / verify forwards switch the attention to the copies."""
+    import logging
+    import os
+    import re
+    from sglang.srt.layers.quantization.sharar_w3 import attach as at
+    log = logging.getLogger(__name__)
+    ckpt = at.Checkpoint(directory, revision)
+    device = next(model.parameters()).device
+    check = os.environ.get("SGLANG_SHARAR_W3_CHECK") == "1"
+    used, checks, n_attn, n_exp, gib = set(), [], 0, 0, 0.0
+    for name, module in list(model.named_modules()):
+        if "mtp" in name or "visual" in name or "draft" in name:
+            continue
+        hit = re.search(r"layers\.(\d+)\.", name + ".")
+        if hit is None:
+            continue
+        i = int(hit.group(1))
+        cls = type(module).__name__
+        if experts and cls == "Inkling2MoE" and f"layers.{i}.experts.w13" in ckpt.weights:
+            fc1, fc2 = _load_w3(ckpt, f"layers.{i}.experts.w13", device), _load_w3(ckpt, f"layers.{i}.experts.w2", device)
+            ex = w3_moe.W3Experts.from_stacked(fc1, fc2, EXPERTS)
+            new = W3InklingExperts(ex)
+            if check:
+                g = torch.Generator(device=device).manual_seed(1234 + i)
+                x = torch.randn(16, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
+                wts, ids = module.gate(x)
+                checks.append((f"{name}.experts", _rel(new(x, wts, ids), module.experts(x, wts, ids))))
+            module.experts = new  # the NVFP4 / MXFP8 experts (and their Marlin copies) are freed with the old module
+            used.update({f"layers.{i}.experts.w13", f"layers.{i}.experts.w2"})
+            n_exp += 1
+            gib += (fc1.bytes + fc2.bytes) / 2**30
+        if attention and cls == "Inkling2Attention" and f"layers.{i}.attn.qkvg" in ckpt.weights:
+            qkvr, wo = module.qkvr, module.wo_ud
+            if getattr(qkvr, "tp_size", 1) != 1:
+                raise RuntimeError("Inkling W3 attention: TP > 1 is not supported")
+            wq = qkvr.weight
+            keep = torch.cat([wq[Q + K_ + V_:Q + K_ + V_ + R], wq[Q + K_ + V_ + R + G:]]).contiguous()
+            qkvg = _load_w3(ckpt, f"layers.{i}.attn.qkvg", device)
+            o = _load_w3(ckpt, f"layers.{i}.attn.o", device)
+            if qkvg.out_features != QKVG_ROWS or wq.shape[0] != Q + K_ + V_ + R + G + keep.shape[0] - R:
+                raise ValueError(f"{name}: qkvr {tuple(wq.shape)} against the checkpoint's qkvg {qkvg.out_features}")
+            m_q = W3QKVRMethod(qkvr.quant_method, qkvg, keep)
+            m_o = at.W3Method(wo.quant_method, o, None, 128)
+            if check:
+                g = torch.Generator(device=device).manual_seed(4321 + i)
+                x = torch.randn(8, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
+                xo = torch.randn(8, o.in_features, device=device, dtype=torch.bfloat16, generator=g)
+                checks.append((f"{name}.qkvr", _rel(m_q.apply(qkvr, x), qkvr.quant_method.apply(qkvr, x))))
+                checks.append((f"{name}.wo_ud", _rel(m_o.apply(wo, xo), wo.quant_method.apply(wo, xo))))
+            qkvr.quant_method, wo.quant_method = m_q, m_o
+            used.update({f"layers.{i}.attn.qkvg", f"layers.{i}.attn.o"})
+            n_attn += 1
+            gib += (qkvg.bytes + o.bytes) / 2**30
+    missing = set(ckpt.weights) - used
+    if missing and (experts and attention):
+        raise ValueError(f"{len(missing)} checkpoint matrices not attached, e.g. {sorted(missing)[:4]}")
+    if checks:
+        worst = max(checks, key=lambda c: c[1])
+        log.info("sharar W3 check (Inkling): %d modules, mean rel %.4f, worst %s %.4f", len(checks),
+                 sum(c[1] for c in checks) / len(checks), *worst)
+        if worst[1] > 0.6:
+            raise RuntimeError(f"sharar W3 check failed: {worst}")
+    at._COVERAGE["total"] = 0
+    forward = model.forward
+
+    def forward_with_mode(*args, **kwargs):
+        fb = kwargs.get("forward_batch")
+        if fb is None:
+            fb = next((a for a in args if hasattr(a, "forward_mode")), None)
+        at.set_mode(fb)
+        try:
+            return forward(*args, **kwargs)
+        finally:
+            at._ACTIVE = False
+
+    model.forward = forward_with_mode
+    w3._workspace(device, 16 * w3.MAX_ROWS * 34816, 1 << 16)
+    w3._module()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    info = {"experts_layers": n_exp, "attention_layers": n_attn, "gib": round(gib, 2), "dir": str(directory),
+            "method": ckpt.manifest.get("method")}
+    log.info("sharar W3 attached (Inkling): %s", info)
+    return info
