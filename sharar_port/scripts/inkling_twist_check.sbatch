@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Gate for the pre-softmax twist sweep (sharar #373; submit the sweep with --dependency=afterok on this job): the relaxed-rule
 # tests on a GPU (the soft rule's and the twist's law through the real chain kernel), then per drafter an exact server and a
-# TWIST=1 RELAX=3:2.0:2 server on the first 40 GPQA questions (T 1.0, top-p 1, top-k 0, reasoning effort low). Exits non-zero
+# TWIST=1 RELAX=3:2.0:2 server on the first 40 GPQA questions (T 1.0, top-p 1, top-k 0, reasoning effort low, 32K tokens). Exits non-zero
 # unless every test passes, both servers of a pair answer, and the twist server accepts more per verify round than exact.
 #SBATCH -J ik-twist-check
 #SBATCH -p beta_test
@@ -48,7 +48,7 @@ for d in dspark dflash2; do
   for pair in "31900 exact" "31901 twist"; do set -- $pair
     (cd $S/sharar-eval && SHARAR_RESULTS=$S/sharar_results VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run --url http://127.0.0.1:$1 --plain \
       --model inkling-2-mini --label twistcheck-$d-$2 --tasks gpqa --limit 40 --thinking --reasoning-effort low --temperature 1.0 --top-p 1 --top-k 0 \
-      --seed 0 --concurrency 16 --engine "twist check $d $2" --out $OUT/$d-$2) > $LOGS/inkling_twist_check_eval_${d}_$2_$SLURM_JOB_ID.log 2>&1 &
+      --seed 0 --max-tokens 32768 --concurrency 16 --engine "twist check $d $2" --out $OUT/$d-$2) > $LOGS/inkling_twist_check_eval_${d}_$2_$SLURM_JOB_ID.log 2>&1 &
     evals+=($!)
   done
   wait "${evals[@]}"
