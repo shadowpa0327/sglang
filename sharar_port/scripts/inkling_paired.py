@@ -15,8 +15,10 @@ so a rerun reproduces the files exactly. Reads inkling_summarize.py's CSVs (run 
               and the tail (answers past 100K tokens, capped answers, visible answers over 4K tokens)
   greedy      greedy relaxed verification (inkling_greedy_sweep.sbatch): each K:M against the same drafter's exact run at the same
               cap and thinking mode, on GSM8K and MMLU-Pro (one run each: greedy is deterministic), with acceptance and length
+  fp8         sharar's FP8 trunk (combined sweep, TRUNK=fp8): FP8 alone and FP8 + 3:2.0 s0.25 + sharing 4:12:48, each against
+              exact and against its BF16 twin (exact; the BF16 stack), LiveCodeBench at 256K and GPQA at 120K
 
-Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|greedy|all] [OUT_DIR]   (needs numpy: the sglang-main env)
+Usage: python inkling_paired.py [stacks|lcb256|headtohead|tradeoff|verbosity|greedy|fp8|all] [OUT_DIR]   (needs numpy: the sglang-main env)
 Writes <name>.csv to OUT_DIR (default: runs_inkling/summary).
 """
 import csv
@@ -307,9 +309,40 @@ def greedy():
     write("greedy_paired", out)
 
 
+def fp8():
+    summ = {(r["task"], r["drafter"], r["setting"]): r for r in csv.DictReader(open(f"{R}/summary/inkling_summary.csv")) if r["sweep"] == "combo"}
+    arms = [("exact", "noshare", "exact", "exact", None), ("exact", "noshare-fp8", "FP8 trunk", "fp8trunk", "exact"),
+            ("k3m2.0s0.25", "m4_12_48", "3:2.0 s0.25 + sharing", "k3m2.0s0.25+moe4:12:48", None),
+            ("k3m2.0s0.25", "m4_12_48-fp8", "FP8 trunk + 3:2.0 s0.25 + sharing", "k3m2.0s0.25+moe4:12:48+fp8trunk", "3:2.0 s0.25 + sharing")]
+    rng, out = np.random.default_rng(0), []
+    for task in ("lcb_v6_2408_2505", "gpqa"):
+        for dr, Dr in (("dspark", "DSpark"), ("dflash2", "DFlash2")):
+            A = {label: combo_runs(task, dr, rel, moe) for rel, moe, label, code, twin in arms}
+            if not A["exact"]:
+                continue
+            q = sorted(A["exact"][0])
+            B = [rng.integers(0, len(q), len(q)) for _ in range(4000)]
+            P = {k: np.array([np.mean([r[i]["correct"] for r in v]) for i in q]) for k, v in A.items() if v}
+            for rel, moe, label, code, twin in arms:
+                rs, s = A[label], summ.get((task, Dr, code), {})
+                row = {"config": f"{SHORT[task]} {Dr} {label}", "task": SHORT[task], "cap_k": CAP[task], "drafter": Dr, "arm": label,
+                       "trunk": "fp8" if "fp8" in code else "bf16", "runs": len(rs), "accuracy": s.get("acc_mean", ""),
+                       "capped_pct": f"{100 * np.mean([r[i]['capped'] for r in rs for i in q]):.2f}" if rs else "",
+                       "tokens_growth_pct": s.get("tokens_growth_pct", "") or ("0" if label == "exact" else ""), "accept_len": s.get("accept_len", "")}
+                for name, ref in (("vs_exact", "exact"), ("vs_bf16", twin)):
+                    if label == "exact" or ref is None or label not in P or ref not in P:
+                        row.update({f"{name}_pts": "", f"{name}_lo": "", f"{name}_hi": ""})
+                        continue
+                    d = P[label] - P[ref]
+                    b = [100 * d[ix].mean() for ix in B]
+                    row.update({f"{name}_pts": f"{100 * d.mean():.2f}", f"{name}_lo": f"{np.percentile(b, 2.5):.2f}", f"{name}_hi": f"{np.percentile(b, 97.5):.2f}"})
+                out.append(row)
+    write("fp8_paired", out)
+
+
 if __name__ == "__main__":
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
-    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity, "greedy": greedy}
+    jobs = {"stacks": stacks, "lcb256": lcb256, "headtohead": headtohead, "tradeoff": tradeoff, "verbosity": verbosity, "greedy": greedy, "fp8": fp8}
     os.makedirs(OUT, exist_ok=True)
     for name, fn in jobs.items():
         if which in (name, "all"):
