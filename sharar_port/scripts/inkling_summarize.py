@@ -110,7 +110,7 @@ def sharing_valid(tag, batch=16):
 
 
 # relaxed verification and expert sharing alone and together (inkling_combo_sweep.sbatch), one seed a server at 16 live
-def accept_combo():  # (task, drafter, relax, moe, seed) -> accept length; the task is the sweep folder's (sweep_combo_<task>)
+def accept_combo():  # (task, drafter, relax, moe, seed, trunk) -> accept length; the task is the sweep folder's (sweep_combo_<task>)
     acc = {}
     for d in sweep_dirs("combo"):
         p = f"{d}/accept.tsv"
@@ -118,9 +118,10 @@ def accept_combo():  # (task, drafter, relax, moe, seed) -> accept length; the t
             continue
         task = os.path.basename(d)[len("sweep_combo_"):]
         for line in open(p):
-            job, drafter, relax, moe, seed, mean, n = line.rstrip("\n").split("\t")
+            f = line.rstrip("\n").split("\t")  # 7 columns before the trunk column (bf16), 8 since
+            job, drafter, relax, moe, seed, mean, n = f[:7]
             if mean != "nan":
-                acc[(task, drafter, relax, moe, seed)] = float(mean)
+                acc[(task, drafter, relax, moe, seed, f[7] if len(f) > 7 else "bf16")] = float(mean)
     return acc
 
 
@@ -136,15 +137,16 @@ def relax_of(code):  # the RELAX string of a relax code
 
 ca = accept_combo()
 for d in sorted(x for sd in sweep_dirs("combo") for x in glob.glob(f"{sd}/ik-*-g*k-s[0-9]")):
-    m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|k\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
+    m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|k\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))(-fp8)?-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
                      os.path.basename(d))
-    drafter, rcode, mcode, keep, per, budget, task, cap_k, seed = m.groups()
+    drafter, rcode, mcode, keep, per, budget, fp8, task, cap_k, seed = m.groups()
     rule, gate, s_ = soft_rule(rcode)
     moe = f"{keep}:{per}:{budget}" if keep else "none"
-    setting = rcode if mcode == "noshare" else ("" if rcode == "exact" else rcode + "+") + f"moe{moe}"
+    # exact, a relax code, moe<keep:per:budget>, or several joined by "+"; "fp8trunk" for sharar's FP8 trunk (never "exact")
+    setting = "+".join([p for p in (rcode if rcode != "exact" else "", f"moe{moe}" if keep else "", "fp8trunk" if fp8 else "") if p]) or "exact"
     runs.append(dict(sweep="combo", drafter=DRAFTER[drafter], setting=setting, rule=rule, gate=gate, s=s_,
                      keep=int(keep) if keep else "", per_request=int(per) if per else "", budget=int(budget) if budget else "",
-                     batch=16, cap_k=int(cap_k), seed=int(seed), dir=d, accept_len=ca.get((task, drafter, relax_of(rcode), moe, seed), "")))
+                     batch=16, cap_k=int(cap_k), seed=int(seed), dir=d, accept_len=ca.get((task, drafter, relax_of(rcode), moe, seed, "fp8" if fp8 else "bf16"), "")))
 
 for r in runs:
     it = items(r["dir"])
