@@ -15,8 +15,9 @@ N_ITEMS = {"gpqa": 198, "lcb_v6_2408_2505": 454}  # a seed is complete with all 
 DRAFTER = {"dspark": "DSpark", "dflash2": "DFlash2"}
 
 
-def sweep_dirs(kind):  # sweep_<kind> and sweep_<kind>_<task> for known tasks only: never a quarantined folder
-    return [f"{RUNS}/sweep_{kind}"] + [f"{RUNS}/sweep_{kind}_{t}" for t in N_ITEMS if t != "gpqa"]
+def sweep_dirs(kind):  # sweep_<kind> and sweep_<kind>_<task> for known tasks only: never a quarantined folder. The soft and
+    # sharing sweeps keep GPQA in sweep_<kind>; the combined sweep writes sweep_combo_gpqa
+    return [f"{RUNS}/sweep_{kind}"] + [f"{RUNS}/sweep_{kind}_{t}" for t in N_ITEMS]
 
 
 def task_of(run_dir):
@@ -109,13 +110,17 @@ def sharing_valid(tag, batch=16):
 
 
 # relaxed verification and expert sharing alone and together (inkling_combo_sweep.sbatch), one seed a server at 16 live
-def accept_combo():
+def accept_combo():  # (task, drafter, relax, moe, seed) -> accept length; the task is the sweep folder's (sweep_combo_<task>)
     acc = {}
-    for p in [f"{d}/accept.tsv" for d in sweep_dirs("combo") if os.path.exists(f"{d}/accept.tsv")]:
+    for d in sweep_dirs("combo"):
+        p = f"{d}/accept.tsv"
+        if not os.path.exists(p) or not os.path.basename(d).startswith("sweep_combo_"):
+            continue
+        task = os.path.basename(d)[len("sweep_combo_"):]
         for line in open(p):
             job, drafter, relax, moe, seed, mean, n = line.rstrip("\n").split("\t")
             if mean != "nan":
-                acc[(drafter, relax, moe, seed)] = float(mean)
+                acc[(task, drafter, relax, moe, seed)] = float(mean)
     return acc
 
 
@@ -133,13 +138,13 @@ ca = accept_combo()
 for d in sorted(x for sd in sweep_dirs("combo") for x in glob.glob(f"{sd}/ik-*-g*k-s[0-9]")):
     m = re.fullmatch(r"ik-(dspark|dflash2)-(exact|u[0-9.]+|k\d+m[0-9.]+s[0-9.]+)-(noshare|m(\d+)_(\d+)_(\d+))-(lcb_v6_2408_2505|gpqa)-g(\d+)k-s(\d)",
                      os.path.basename(d))
-    drafter, rcode, mcode, keep, per, budget, _, cap_k, seed = m.groups()
+    drafter, rcode, mcode, keep, per, budget, task, cap_k, seed = m.groups()
     rule, gate, s_ = soft_rule(rcode)
     moe = f"{keep}:{per}:{budget}" if keep else "none"
     setting = rcode if mcode == "noshare" else ("" if rcode == "exact" else rcode + "+") + f"moe{moe}"
     runs.append(dict(sweep="combo", drafter=DRAFTER[drafter], setting=setting, rule=rule, gate=gate, s=s_,
                      keep=int(keep) if keep else "", per_request=int(per) if per else "", budget=int(budget) if budget else "",
-                     batch=16, cap_k=int(cap_k), seed=int(seed), dir=d, accept_len=ca.get((drafter, relax_of(rcode), moe, seed), "")))
+                     batch=16, cap_k=int(cap_k), seed=int(seed), dir=d, accept_len=ca.get((task, drafter, relax_of(rcode), moe, seed), "")))
 
 for r in runs:
     it = items(r["dir"])
