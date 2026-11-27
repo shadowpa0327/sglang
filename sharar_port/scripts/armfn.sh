@@ -26,6 +26,12 @@ case $arm in
   fastqadmtp21) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 ;;  # + relaxed 2:1 on the MTP chain
   fastqadmtpsoft*) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadmtpsoft} ;;  # fastqadmtp21 with the soft roll
   fastqadmtp32) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=3 SGLANG_DFLASH_RELAXED_MARGIN=2.0 ;;  # + relaxed 3:2 on the MTP chain
+  # gated vs ungated soft rule (2026-11-27): ungated = Hibana's sampled rule, every draft's coin scaled by e^-s (top-k
+  # 1000000, margin inf); gated 3:2.0 = Hibana's greedy K:M as the gate; fastqadmtpexact = fastqadmtp under its own name,
+  # the same-build MTP exact reference (fastqadmtp's GPQA runs came from another build)
+  fastqadmtpexact) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 ;;
+  fastqadmtpu*) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=1000000 SGLANG_DFLASH_RELAXED_MARGIN=inf SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadmtpu} ;;
+  fastqadmtp32soft*) export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=3 SGLANG_DFLASH_RELAXED_MARGIN=2.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadmtp32soft} ;;
   w3qadmtp)     export SPEC=mtp SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 ;;  # w3qad with the MTP drafter (no sharing)
   w3trunk)   export SGLANG_SHARAR_W3=$W3 ;;                                                  # 3-bit trunk, NVFP4 experts
   w3experts) export SGLANG_SHARAR_W3=$W3 SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_W3_TRUNK=0 ;;  # 3-bit experts, BF16 trunk
@@ -34,6 +40,10 @@ case $arm in
   fastqadsoftnoshare*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadsoftnoshare}  # fastqadsoft<s> without expert sharing
                 export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
   fastqadsoft*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadsoft}  # fastqad with the soft roll (fastqadsoft0.5: s = 0.5)
+                export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
+  fastqadu*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=1000000 SGLANG_DFLASH_RELAXED_MARGIN=inf SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqadu}  # DFlash2, ungated soft rule
+                export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
+  fastqad32soft*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=3 SGLANG_DFLASH_RELAXED_MARGIN=2.0 SGLANG_DFLASH_RELAXED_SOFT=${arm#fastqad32soft}  # DFlash2, gated 3:2.0
                 export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
   *) echo "unknown arm $arm"; exit 2 ;;
 esac

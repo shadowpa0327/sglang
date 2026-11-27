@@ -15,7 +15,7 @@
 PORT_ROOT=/ddn/scratch/cornell/cchang/sglang-fn-soft/sharar_port  # the soft-rule branch
 export ENV_SH=$PORT_ROOT/scripts/env_gb200.sh PORT_ROOT
 source $ENV_SH
-EVAL=/ddn/scratch/cornell/cchang/sharar-eval
+EVAL=${EVAL:-/ddn/scratch/cornell/cchang/sharar-eval}  # the harness checkout (a pinned worktree keeps a sweep on one harness)
 export SHARAR_RESULTS=/ddn/scratch/cornell/cchang/sharar_results
 CAPS=${CAPS:-248}; SEEDS=${SEEDS:-"0 1 2"}; CONC=${CONC:-16}; TASK=${TASK:-gpqa}  # gpqa or lcb_v6
 MAXCAP=$(for c in $CAPS; do echo $c; done | sort -n | tail -1)
