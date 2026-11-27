@@ -47,7 +47,7 @@ print(f"n={len(xs)} accuracy {100 * sum(x['correct'] for x in xs) / max(len(xs),
 EOF
 )
   st=$PORT_ROOT/results/stats_fn-${arm}_30100.json  # serve.sh's relaxed stats: the rule key each request ran under
-  [ -f $st ] && echo "$arm: rule keys in the server's stats: $(grep -oE '"rule": *"[^"]+"' $st | sort | uniq -c | tr '\n' ' ' | cut -c1-200)"
+  [ -f $st ] && echo "$arm: rule keys in the server's stats: $(python3 -c "import json, sys; print(', '.join(json.load(open(sys.argv[1]))['rules']))" $st 2>&1 | cut -c1-200)"
   errs=$(grep -c Traceback $log)
   verdict=$(python3 -c "print('PASS' if $acc >= $exact + 0.2 and $errs == 0 and 'n=24 ' in '$res' else 'FAIL')")
   echo "$arm: $res, accept $acc (exact on GPQA $exact), server tracebacks $errs -> $verdict"
