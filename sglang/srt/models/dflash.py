@@ -369,7 +369,9 @@ class DFlashAttention(nn.Module):
             q, k = apply_qk_norm(q, k, self.q_norm, self.k_norm, self.head_dim)
             q, k = self.rotary_emb(positions, q, k)
         if self.scan_q is not None:
-            self.scan_q[: q.shape[0]].copy_(q)
+            # padded graph-capture batches can outgrow the buffer; only real requests' rows are read
+            n = min(q.shape[0], self.scan_q.shape[0])
+            self.scan_q[:n].copy_(q[:n])
         if self.v_scale is not None:
             v = v * self.v_scale
         if self.attention_sink_bias is None:
