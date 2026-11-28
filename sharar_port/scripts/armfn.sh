@@ -26,6 +26,7 @@ case $arm in
   w3qad)    export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 ;;  # QAD-trained trunk copies, the same routed experts
   w3think)  export SGLANG_SHARAR_W3=$W3THINK SGLANG_SHARAR_W3_EXPERTS=1 ;;  # GPTQ trunk + experts recalibrated on thinking traces
   fastqad)   export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 ;;  # fast with the QAD copies
+  fastqadg*) export SGLANG_SHARAR_W3=$W3QAD SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=${arm#fastqadg} ;;  # fastqad at greedy margin M: fastqadg0.5 = 2:0.5
   fastthink) export SGLANG_SHARAR_W3=$W3THINK SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 SGLANG_DFLASH_RELAXED_TOP_K=2 SGLANG_DFLASH_RELAXED_MARGIN=1.0 ;;  # fast with the think copies
   # the fast arms with the MTP drafter: 3-bit copies + expert sharing, exact verification unless a K:M rule is set (eagle_utils relaxed patch)
   fastmtp)      export SPEC=mtp SGLANG_SHARAR_W3=$W3 SGLANG_SHARAR_W3_EXPERTS=1 SGLANG_SHARAR_MOE=4:12:64 ;;
