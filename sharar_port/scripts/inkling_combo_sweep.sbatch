@@ -25,7 +25,8 @@ WT=${WT:-$S/sglang-inkling-far-pages}
 EVAL=${EVAL:-$S/sharar-eval}  # the harness checkout (pin it: a worktree at the references' commit)
 # PAGES=n (job-wide, or a unit's fifth field drafter/relax/moe/seed/pages): n far pages a DFlash2 draft reads (dflash_far_pages.py, sharar #336) with the compact draft cache at
 # its 2048-token window; tags -pg<n> after the trunk. TASK=ruler2-*: RULER v2, greedy, thinking off (reasoning effort
-# none), the first LIMIT items, one run a unit (the seed only names it). SAVE_TEXT=1 keeps every whole generation.
+# none), the first LIMIT items, one run a unit (seed 0 untagged, seed n > 0 a replicate tagged -r<n>). SAVE_TEXT=1 keeps
+# every whole generation. Relaxed units count their relaxed accepts in $LOGS/relaxed_stats_<tag>_<job>.json.
 PAGES_ARM=${PAGES:-0}; LIMIT=${LIMIT:-240}
 LOGS=$WT/sharar_port/logs; mkdir -p $LOGS  # this worktree's, not the shared ~/sglang
 DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
@@ -60,11 +61,12 @@ run_unit() {  # run_unit <gpu> <drafter/relax/moe/seed>
   [ $pages -gt 0 ] && [ $drafter != dflash2 ] && { echo "[gpu $g] $2: far pages need the DFlash2 draft"; return 1; }
   tag=ik-$drafter-$(relax_code $relax)-$([ $moe = none ] && echo noshare || echo m${moe//:/_})$([ $TRUNK_ARM = fp8 ] && echo -fp8)$([ $pages -gt 0 ] && echo -pg$pages)-$TASK-g${CAPK}k-s$seed
   local MODE=(--thinking --reasoning-effort xhigh --temperature 1.0 --top-p 1 --top-k 0 --seed $seed --max-tokens $MAXTOK)
-  [[ $TASK == ruler2* ]] && { tag=${tag%-g${CAPK}k-s$seed}-l$LIMIT; MODE=(--reasoning-effort none --limit $LIMIT); }
+  [[ $TASK == ruler2* ]] && { tag=${tag%-g${CAPK}k-s$seed}-l$LIMIT$([ $seed = 0 ] || echo -r$seed); MODE=(--reasoning-effort none --limit $LIMIT); }
   log=$LOGS/inkling_combo_server_${tag}_${SLURM_JOB_ID}.log
   rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
   echo "[$(date -Is)] gpu $g: $tag ($rev)"
-  (unset RELAX MOE TRUNK TRUNK_CHECK TWIST SGLANG_DFLASH_DRAFT_PAGES; export WT SPEC=$spec MAXRUN=16
+  (unset RELAX MOE TRUNK TRUNK_CHECK TWIST SGLANG_DFLASH_DRAFT_PAGES SGLANG_DFLASH_RELAXED_STATS; export WT SPEC=$spec MAXRUN=16
+   [ $relax != exact ] && export SGLANG_DFLASH_RELAXED_STATS=$LOGS/relaxed_stats_${tag}_${SLURM_JOB_ID}.json
    [ $pages -gt 0 ] && export SGLANG_DFLASH_DRAFT_PAGES=$pages
    [ $relax != exact ] && export RELAX=$relax; [ $moe != none ] && export MOE=$moe; [ $TRUNK_ARM = fp8 ] && export TRUNK=fp8; [ $TWIST_ARM = 1 ] && [ $relax != exact ] && export TWIST=1
    exec setsid $WT/sharar_port/scripts/inkling_serve.sh $g $port $extra) > $log 2>&1 &
