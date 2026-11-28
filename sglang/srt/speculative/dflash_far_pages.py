@@ -129,13 +129,17 @@ class DraftFarPages:
         self.kv_pool = worker.draft_model_runner.token_to_kv_pool
         self.target_req_to_token = worker.model_runner.req_to_token_pool.req_to_token
         self.draft_req_to_token = worker.draft_model_runner.req_to_token_pool.req_to_token
-        dtype = self.kv_pool._get_key_buffer(self.layer_ids[0]).dtype
-        if dtype not in (torch.bfloat16, torch.float16):
-            raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES re-rotates cached keys; the draft KV cache is {dtype}")
+        k0 = self.kv_pool._get_key_buffer(self.layer_ids[0])
+        if k0.dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES re-rotates cached keys; the draft KV cache is {k0.dtype}")
+        if k0.dim() != 3:  # [token slots, kv heads, head dim]: no page-major layout
+            raise NotImplementedError(f"SGLANG_DFLASH_DRAFT_PAGES needs a token-major draft KV pool, got {type(self.kv_pool).__name__}")
         self.tp = getattr(worker.draft_model_runner, "tp_group", None)
         slots = int(self.target_req_to_token.shape[0])
         n = self.pages * PAGE
-        loc = self._reserve(worker.draft_model_runner.token_to_kv_pool_allocator, slots * n)
+        if getattr(worker.model_runner.token_to_kv_pool, "post_capture_active", False):
+            raise NotImplementedError("SGLANG_DFLASH_DRAFT_PAGES: a post-capture KV resize would hand the scratch pages back")
+        loc = self._reserve(worker.draft_model_runner.token_to_kv_pool_allocator, slots * n, worker.model_runner)
         self.scratch = loc.view(slots, n).to(self.draft_req_to_token.dtype)
         # The scan layer copies its (post-RoPE) queries here inside the draft forward, CUDA graphs included
         rows = slots * self.block
@@ -148,22 +152,30 @@ class DraftFarPages:
                     self.pages, PAGE, self.pages_from, self.context, self.scan_layer, self.window, slots * n)
 
     @staticmethod
-    def _reserve(alloc, tokens: int) -> torch.Tensor:
+    def _reserve(alloc, tokens: int, target_runner=None) -> torch.Tensor:
         """Take the pool's top pages out of the allocator for good (its size shrinks with them, so the idle leak check
-        stays balanced and a clear() cannot hand them back), and return their token slots."""
-        if not all(hasattr(alloc, a) for a in ("num_pages", "free_pages", "size", "page_size")):
+        stays balanced and a clear() cannot hand them back), and return their token slots. A hybrid sliding-window
+        allocator (Inkling's) gives them from its full-attention side, whose ids index the draft pool; that tree's idle
+        check reads the full capacity off the target runner after the graphs are captured, so it shrinks there too."""
+        sub = getattr(alloc, "full_attn_allocator", None) or alloc
+        if not all(hasattr(sub, a) for a in ("num_pages", "free_pages", "size", "page_size")):
             raise NotImplementedError(f"SGLANG_DFLASH_DRAFT_PAGES: cannot reserve scratch slots from {type(alloc).__name__}")
-        ps = int(alloc.page_size)
+        ps = int(sub.page_size)
         need = -(-tokens // ps)
-        if hasattr(alloc, "merge_and_sort_free"):
-            alloc.merge_and_sort_free()
-        top = torch.arange(alloc.num_pages - need + 1, alloc.num_pages + 1, dtype=torch.int64, device=alloc.free_pages.device)
-        free = torch.isin(alloc.free_pages, top)
+        if hasattr(sub, "merge_and_sort_free"):
+            sub.merge_and_sort_free()
+        top = torch.arange(sub.num_pages - need + 1, sub.num_pages + 1, dtype=torch.int64, device=sub.free_pages.device)
+        free = torch.isin(sub.free_pages, top)
         if int(free.sum()) != need:
             raise RuntimeError("SGLANG_DFLASH_DRAFT_PAGES: the pool's top pages are already in use")
-        alloc.free_pages = alloc.free_pages[~free]
-        alloc.num_pages -= need
-        alloc.size -= need * ps
+        sub.free_pages = sub.free_pages[~free]
+        sub.num_pages -= need
+        sub.size -= need * ps
+        if sub is not alloc:
+            if not hasattr(alloc, "_size_full") or getattr(target_runner, "full_max_total_num_tokens", None) is None:
+                raise NotImplementedError(f"SGLANG_DFLASH_DRAFT_PAGES: cannot rebalance {type(alloc).__name__}")
+            alloc._size_full -= need * ps
+            target_runner.full_max_total_num_tokens -= need * ps
         return (top[:, None] * ps + torch.arange(ps, device=top.device)).reshape(-1)[:tokens]
 
     def plan(self, reqs, req_pool_indices: torch.Tensor, prefix_lens: torch.Tensor,

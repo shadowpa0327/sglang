@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from sglang.srt.speculative.dflash_far_pages import PAGE, band_start, page_mass, pick_pages, rotate
+from sglang.srt.speculative.dflash_far_pages import PAGE, DraftFarPages, band_start, page_mass, pick_pages, rotate
 
 
 def cos_sin(max_pos, rot, theta=10000.0):
@@ -68,6 +68,41 @@ def main():
     e = (rotate(cached, delta, cs, True) - rotate(raw, packed_pos, cs, True)).abs().max().item()
     print(f"pack: delta >= 0 {bool((delta >= 0).all())}, re-rotated == rotated at packed positions (err {e:.2e})")
     ok &= bool((delta >= 0).all()) and e < 1e-2
+    # scratch reservation: the top pages leave a plain paged allocator, and a hybrid sliding-window one's full side
+    # (with the target runner's full capacity, which Inkling's idle leak check reads)
+    class Paged:
+        def __init__(self, size, ps):
+            self.size, self.page_size, self.num_pages = size, ps, size // ps
+            self.free_pages = torch.arange(1, self.num_pages + 1)
+
+        def merge_and_sort_free(self):
+            pass
+
+    class Hybrid:
+        def __init__(self, size, ps):
+            self.full_attn_allocator, self._size_full, self.page_size, self.free_pages = Paged(size, ps), size, ps, None
+
+    class Runner:
+        full_max_total_num_tokens = 128 * 100
+
+    plain = Paged(64 * 100, 64)
+    loc = DraftFarPages._reserve(plain, 1000)
+    res_ok = (len(loc) == 1000 and int(loc.min()) == 85 * 64 and plain.num_pages == 84 and plain.size == 84 * 64
+              and torch.equal(plain.free_pages, torch.arange(1, 85)))
+    hybrid, runner = Hybrid(128 * 100, 128), Runner()
+    loc = DraftFarPages._reserve(hybrid, 17 * 8 * PAGE, runner)
+    full = hybrid.full_attn_allocator
+    res_ok &= (len(loc) == 17 * 8 * PAGE and int(loc.min()) == 33 * 128 and full.num_pages == 32 and full.size == 32 * 128
+               and hybrid._size_full == 32 * 128 and runner.full_max_total_num_tokens == 32 * 128)
+    busy = Paged(64 * 100, 64)
+    busy.free_pages = busy.free_pages[:-1]  # the top page is in use
+    try:
+        DraftFarPages._reserve(busy, 64)
+        res_ok = False
+    except RuntimeError:
+        pass
+    print(f"reserve: top pages out, sizes and full capacity shrink with them, a used top page refused: {res_ok}")
+    ok &= res_ok
     print("PASS" if ok else "FAIL")
     raise SystemExit(0 if ok else 1)
 
