@@ -19,7 +19,7 @@
 #SBATCH --cpus-per-task=144
 #SBATCH -t 1-00:00:00
 #SBATCH --no-requeue
-#SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/inkling_combo_%j.out
+#SBATCH -o /ddn/scratch/cornell/cchang/sglang-inkling-far-pages/sharar_port/logs/inkling_combo_%j.out
 S=/ddn/scratch/cornell/cchang
 WT=${WT:-$S/sglang-inkling-far-pages}
 EVAL=${EVAL:-$S/sharar-eval}  # the harness checkout (pin it: a worktree at the references' commit)
@@ -27,7 +27,7 @@ EVAL=${EVAL:-$S/sharar-eval}  # the harness checkout (pin it: a worktree at the 
 # its 2048-token window; tags -pg<n> after the trunk. TASK=ruler2-*: RULER v2, greedy, thinking off (reasoning effort
 # none), the first LIMIT items, one run a unit (the seed only names it). SAVE_TEXT=1 keeps every whole generation.
 PAGES_ARM=${PAGES:-0}; LIMIT=${LIMIT:-240}
-LOGS=$HOME/sglang/sharar_port/logs
+LOGS=$WT/sharar_port/logs; mkdir -p $LOGS  # this worktree's, not the shared ~/sglang
 DRAFT=$S/hf_home/hub/models--incoai--Inkling-2-Mini-DFlash2/snapshots/4f9088ea66c21f2b99ed657d1941c306b03e84d2
 TASK=${TASK:-lcb_v6_2408_2505}
 MAXTOK=${MAXTOK:-262144}; CAPK=$((MAXTOK / 1024)); export CTX=${CTX:-270336}  # the servers read CTX
@@ -90,6 +90,7 @@ worker() {  # worker <gpu>: take units off the node's queue until it is empty
   local unit
   while unit=$(flock $Q.lock bash -c "head -1 $Q; sed -i 1d $Q") && [ -n "$unit" ]; do run_unit $1 "$unit"; done
 }
-for g in 0 1 2 3; do worker $g & done
+NGPU=$(nvidia-smi -L | wc -l)  # one worker per GPU the job holds (a 2-GPU test job too)
+for g in $(seq 0 $((NGPU - 1))); do worker $g & done
 wait
 echo "[$(date -Is)] done"
