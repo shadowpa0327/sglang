@@ -536,6 +536,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
+        self._far_pages = None  # speculative/dflash_far_pages.py, built before the draft graphs are captured
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
 
         self._warned_sampling_fallback = False
@@ -1041,6 +1042,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
     def init_cuda_graphs(self):
+        if self._far_pages is None:
+            from sglang.srt.speculative.dflash_far_pages import DraftFarPages
+
+            self._far_pages = DraftFarPages.from_env(self)
         if not self._hosts_draft:
             return
         # Read outside the narrowed draft scope, which hides the target's DP flag.
@@ -3352,6 +3357,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self.use_compact_draft_cache:
             # Rebuild the draft-local sliding-window view from committed target state.
             draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
+            # Far pages: long requests read packed far pages + a shorter band instead of the whole window
+            far_rows = (
+                self._far_pages.plan(
+                    batch.reqs, batch.req_pool_indices, prefix_lens, draft_prefix_lens
+                )
+                if self._far_pages is not None
+                else None
+            )
             self._fill_compact_seq_lens_cpu_bound(
                 batch_seq_lens_cpu=batch.seq_lens_cpu,
                 nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
@@ -3365,6 +3378,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 bs=bs,
                 block_size=block_size,
             )
+            if far_rows:
+                self._far_pages.write_scratch_rows(batch.req_pool_indices, far_rows)
             draft_seq_lens = draft_prefix_lens
             draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
         else:
@@ -3444,6 +3459,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         ):
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
+        if self._far_pages is not None:
+            self._far_pages.store_queries(
+                batch.reqs, batch.req_pool_indices, positions_2d, bs
+            )
 
         if (
             self._is_domino
