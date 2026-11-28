@@ -132,6 +132,64 @@ class W3QKVRMethod:
         return self.base.apply(layer, x, bias, *args, **kwargs)
 
 
+def fp8_linear(x2: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, out_dtype=torch.bfloat16) -> torch.Tensor:
+    """W8A8: x [M, K] bf16 rounded to E4M3 per token (amax / 448), w [N, K] E4M3 with an FP32 scale per row."""
+    m = x2.shape[0]
+    pad = (-m) % 16
+    xs = (x2.float().abs().amax(-1, keepdim=True) / 448.0).clamp_min(1e-12)
+    xq = (x2.float() / xs).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    if pad:
+        xq = torch.cat([xq, xq.new_zeros(pad, xq.shape[1])])
+        xs = torch.cat([xs, xs.new_ones(pad, 1)])
+    y = torch._scaled_mm(xq, w.t(), scale_a=xs, scale_b=scale.view(1, -1), out_dtype=out_dtype)
+    return y[:m] if pad else y
+
+
+class FP8QKVRMethod:
+    """qkvr with q|k|v|gate in FP8 (every call size) and the rel / sink rows from BF16, in SGLang's segment order."""
+
+    def __init__(self, base, w, scale, keep):
+        self.base, self.w, self.scale, self.keep = base, w, scale, keep
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def apply(self, layer, x, bias=None, *args, **kwargs):
+        from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        at._note("FP8 qkvr (Inkling)")
+        x2 = x.reshape(-1, x.shape[-1]).contiguous()
+        a = fp8_linear(x2, self.w, self.scale)
+        b = F.linear(x2, self.keep)
+        y = torch.cat([a[:, :Q + K_ + V_], b[:, :R], a[:, Q + K_ + V_:], b[:, R:]], dim=-1).view(*x.shape[:-1], -1)
+        return y + bias if bias is not None else y
+
+
+class FP8Method:
+    """A linear (or the head) in FP8 W8A8 at every call size."""
+
+    def __init__(self, base, w, scale, out_dtype=torch.bfloat16, note="FP8 linear (Inkling)"):
+        self.base, self.w, self.scale, self.out_dtype, self.note = base, w, scale, out_dtype, note
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def apply(self, layer, x, bias=None, *args, **kwargs):
+        from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        at._note(self.note)
+        y = fp8_linear(x.reshape(-1, x.shape[-1]).contiguous(), self.w, self.scale, self.out_dtype).view(*x.shape[:-1], -1)
+        return y + bias if bias is not None else y
+
+
+def _load_fp8(ckpt, name, device, rows=None):
+    from safetensors.torch import load_file
+    t = load_file(str(ckpt.directory / ckpt.weights[name]["file"]))
+    w, s = t["weight"].to(device), t["scale"].float().to(device)
+    if rows is not None and rows != w.shape[0]:  # the head: pad to SGLang's padded vocabulary
+        w = torch.cat([w, w.new_zeros(rows - w.shape[0], w.shape[1])])
+        s = torch.cat([s, s.new_ones(rows - s.shape[0])])
+    return w.contiguous(), s.contiguous()
+
+
 def _load_w3(ckpt, name, device) -> w3.W3Weight:
     t, cb = ckpt.load(name)
     levels = w3._codebook(cb)
@@ -198,6 +256,23 @@ def attach(model, directory: str, revision: str | None = None, attention: bool =
             used.update({f"layers.{i}.experts.w13", f"layers.{i}.experts.w2"})
             n_exp += 1
             gib += (fc1.bytes + fc2.bytes) / 2**30
+        if attention and cls == "Inkling2Attention" and f"layers.{i}.attn.qkvg_fp8" in ckpt.weights:
+            qkvr, wo = module.qkvr, module.wo_ud
+            wq = qkvr.weight
+            keep = torch.cat([wq[Q + K_ + V_:Q + K_ + V_ + R], wq[Q + K_ + V_ + R + G:]]).contiguous()
+            wf, sf = _load_fp8(ckpt, f"layers.{i}.attn.qkvg_fp8", device)
+            wo8, so8 = _load_fp8(ckpt, f"layers.{i}.attn.o_fp8", device)
+            m_q, m_o = FP8QKVRMethod(qkvr.quant_method, wf, sf, keep), FP8Method(wo.quant_method, wo8, so8)
+            if check:
+                g = torch.Generator(device=device).manual_seed(4321 + i)
+                x = torch.randn(8, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
+                xo = torch.randn(8, wo8.shape[1], device=device, dtype=torch.bfloat16, generator=g)
+                checks.append((f"{name}.qkvr_fp8", _rel(m_q.apply(qkvr, x), qkvr.quant_method.apply(qkvr, x))))
+                checks.append((f"{name}.wo_fp8", _rel(m_o.apply(wo, xo), wo.quant_method.apply(wo, xo))))
+            qkvr.quant_method, wo.quant_method = m_q, m_o
+            used.update({f"layers.{i}.attn.qkvg_fp8", f"layers.{i}.attn.o_fp8"})
+            n_attn += 1
+            gib += (wf.numel() + wo8.numel()) / 2**30
         if attention and cls == "Inkling2Attention" and f"layers.{i}.attn.qkvg" in ckpt.weights:
             qkvr, wo = module.qkvr, module.wo_ud
             if getattr(qkvr, "tp_size", 1) != 1:
@@ -222,6 +297,21 @@ def attach(model, directory: str, revision: str | None = None, attention: bool =
             used.update({f"layers.{i}.attn.qkvg", f"layers.{i}.attn.o"})
             n_attn += 1
             gib += (qkvg.bytes + o.bytes) / 2**30
+    if "lm_head_fp8" in ckpt.weights:
+        owner = next(m for n, m in model.named_modules() if hasattr(m, "lm_head") and "mtp" not in n and "draft" not in n)
+        head = owner.lm_head
+        hw, hs = _load_fp8(ckpt, "lm_head_fp8", device, rows=head.weight.shape[0])
+        lp = getattr(owner, "logits_processor", None)
+        out_dtype = torch.float32 if getattr(lp, "use_fp32_lm_head", False) else torch.bfloat16
+        m_h = FP8Method(head.quant_method, hw, hs, out_dtype, note="FP8 head (Inkling)")
+        if check:
+            g = torch.Generator(device=device).manual_seed(99)
+            x = torch.randn(4, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
+            ref = F.linear(x, head.weight)
+            checks.append(("lm_head_fp8", _rel(m_h.apply(head, x), ref)))
+        head.quant_method = m_h
+        used.add("lm_head_fp8")
+        gib += hw.numel() / 2**30
     missing = set(ckpt.weights) - used
     if missing and (experts and attention):
         raise ValueError(f"{len(missing)} checkpoint matrices not attached, e.g. {sorted(missing)[:4]}")
