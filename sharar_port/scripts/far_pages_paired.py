@@ -44,7 +44,7 @@ IKG = "ik-dflash2-k3m2.0s0.25-m4_12_48-fp8"  # Inkling's sampled fast stack; gre
 
 def fn(arm, task, port, build, log_arm=None):  # a Flash-Next arm: (run dirs, build, tree, server logs)
     stem = f"fn-{arm}" + ("" if task == "gpqa" else f"-{task}")
-    runs = f"{port}/runs/{stem}-l240" if task.startswith("ruler") else f"{port}/runs/{stem}-g248k-s[0-9]*"
+    runs = f"{port}/runs/{stem}-l240*" if task.startswith("ruler") else f"{port}/runs/{stem}-g248k-s[0-9]*"  # RULER: + -r<n>
     return runs, build, TREES["fn"], [f"{port}/logs/{task}_{log_arm or arm}_*.log"], []
 
 
