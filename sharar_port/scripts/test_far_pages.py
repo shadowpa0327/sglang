@@ -33,11 +33,12 @@ def main():
     # the band: page-aligned start, packed + band within W - 1, every older position in a whole page
     W = 2048
     band_ok = True
-    for end in (10240, 10241, 10300, 32767, 65537):
-        for n in (1, 4, 8):
-            s = band_start(end, W, n)
-            fit = n * PAGE + end - s
-            band_ok &= s % PAGE == 0 and fit <= W - 1 and fit > W - 1 - PAGE
+    for align in (64, 128):  # Flash-Next's KV page, Inkling's
+        for end in (10240, 10241, 10300, 32767, 65537):
+            for n in ((1, 4, 8) if align == 64 else (2, 4, 8)):
+                s = band_start(end, W, n, align)
+                fit = n * PAGE + end - s
+                band_ok &= s % align == 0 and fit <= W - 1 and fit > W - 1 - align and (n * PAGE) % align == 0
     print(f"band: aligned, packed + band within W - 1 and within a page of it: {band_ok}")
     ok &= band_ok
     # page mass and the pick against a brute-force softmax

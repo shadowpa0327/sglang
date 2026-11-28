@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 # armfn.sh <arm: exact|fast|w3|share|relax> <gpus a,b> <port>: one Flash-Next eval arm (TP2, DFlash2 block 8).
 arm=$1; gpus=$2; port=$3
+# <arm>pg<N> (e.g. fastqadu0.5pg8): the arm with N far pages a DFlash2 draft reads (dflash_far_pages.py, sharar #336),
+# which needs the compact draft cache at the draft's 2048-token window
+full=$arm; FAR=()
+if [[ $arm =~ ^(.+)pg([0-9]+)$ ]]; then
+  arm=${BASH_REMATCH[1]}; export SGLANG_DFLASH_DRAFT_PAGES=${BASH_REMATCH[2]}; FAR=(--speculative-draft-window-size 2048)
+else
+  unset SGLANG_DFLASH_DRAFT_PAGES
+fi
 PORT_ROOT=${PORT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 W3=${HF_HUB:-/data/ccchang/hf_home/hub}/models--yemara--Qwen3.8-Flash-Next-NVFP4-sharar-w3/snapshots/694e2790772b36297b52bb1dffdc33281d766671
 W3QAD=${HF_HUB:-/data/ccchang/hf_home/hub}/models--yemara--Qwen3.8-Flash-Next-NVFP4-sharar-w3-qad/snapshots/5c4c62a62853caebea8cedda7fbed952efa1effe
@@ -47,5 +55,5 @@ case $arm in
                 export SGLANG_DFLASH_RELAXED_STATS=$PORT_ROOT/logs/relaxed_stats_${arm}_${SLURM_JOB_ID:-local}.json ;;
   *) echo "unknown arm $arm"; exit 2 ;;
 esac
-CTX=${CTX:-40960} MAXRUN=${MAXRUN:-16} exec $PORT_ROOT/scripts/serve.sh flashnext $gpus $port fn-$arm \
-  --served-model-name qwen38-flashnext --disable-shared-experts-fusion
+CTX=${CTX:-40960} MAXRUN=${MAXRUN:-16} exec $PORT_ROOT/scripts/serve.sh flashnext $gpus $port fn-$full \
+  --served-model-name qwen38-flashnext --disable-shared-experts-fusion "${FAR[@]}"

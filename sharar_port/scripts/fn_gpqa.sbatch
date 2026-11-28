@@ -48,9 +48,12 @@ run_arm() {  # run_arm <arm[:task:seeds[:par]]> <gpus> <port>
   for seed in $SEEDS; do
     { for cap in $CAPS; do
       tag=fn-$arm$([ $TASK = gpqa ] || echo -$TASK)-g${cap}k-s$seed
+      # RULER v2 (TASK=ruler2-*): greedy, thinking off, its own 4,096-token cap, the first LIMIT items (one run)
+      MODE=(--thinking --temperature 1.0 --seed $seed --max-tokens $((cap * 1024)))
+      [[ $TASK == ruler2* ]] && { tag=fn-$arm-$TASK-l${LIMIT:-240}; MODE=(--limit ${LIMIT:-240}); }
       echo "[$(date -Is)] $tag: start"
-      (cd $EVAL && VIRTUAL_ENV= ~/.local/bin/uv run --frozen sharar-eval run --url http://127.0.0.1:$port --plain --model qwen38-flashnext \
-        --label $tag --tasks $TASK --thinking --temperature 1.0 --seed $seed --max-tokens $((cap * 1024)) \
+      (cd $EVAL && VIRTUAL_ENV= SHARAR_SAVE_TEXT_DIR=${SAVE_TEXT:+$PORT_ROOT/texts/$tag} ~/.local/bin/uv run --frozen sharar-eval run --url http://127.0.0.1:$port --plain --model qwen38-flashnext \
+        --label $tag --tasks $TASK "${MODE[@]}" \
         --concurrency $CONC --engine "sglang sharar-port@$COMMIT gb200 $arm" --out $PORT_ROOT/runs/$tag) \
         > $PORT_ROOT/logs/eval_${tag}.log 2>&1
       echo "[$(date -Is)] $tag: rc=$? $(tail -3 $PORT_ROOT/logs/eval_${tag}.log | tr '\n' ' ' | cut -c1-300)"

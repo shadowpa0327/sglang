@@ -12,13 +12,14 @@ SGLANG_DFLASH_DRAFT_CONTEXT tokens back, both without RoPE (by content, not dist
 the softmax over all held keys, summed over query heads and block rows, and the `pages` whole pages before the band
 with the most mass win. Placing: their K/V (every draft layer) are copied into the request's scratch slots, keys
 re-rotated from their true positions to the n positions right before the band's start, so packed pages, band and
-block are one softmax at distances the draft was trained on. The band starts on a 64-token page boundary.
+block are one softmax at distances the draft was trained on. The band starts on a boundary of both the 64-token page
+and the KV page size (64 on Flash-Next, 128 on Inkling).
 
 This SGLang port keeps the draft's K/V for every committed position in the draft KV pool already (the compact draft
 cache only narrows what the draft attends to), so no extra history ring is needed: the scan reads the scan layer's
 cached keys and un-rotates them, and the draft-local req->token rows of a request with far pages are rewritten to
 [scratch slots][band slots][block slots]. Needs --speculative-draft-window-size equal to the draft's window, a draft
-whose every layer is sliding-window attention with default RoPE, and a page size dividing 64. Selection syncs each
+whose every layer is sliding-window attention with default RoPE, and pages x 64 filling whole KV pages. Selection syncs each
 round's sequence lengths to the host and runs one request at a time in torch (correctness first).
 
 Env: SGLANG_DFLASH_DRAFT_PAGES (far pages a draft reads; 0, the default: off, the draft runs exactly as before),
@@ -26,6 +27,7 @@ SGLANG_DFLASH_DRAFT_PAGES_FROM (10240), SGLANG_DFLASH_DRAFT_CONTEXT (32768), SGL
 """
 
 import logging
+import math
 import os
 from typing import List, Optional, Tuple
 
@@ -54,10 +56,10 @@ def rotate(x: torch.Tensor, pos: torch.Tensor, cos_sin_cache: torch.Tensor, neox
     return torch.cat([out, tail], dim=-1) if tail.numel() else out
 
 
-def band_start(end: int, window: int, n: int) -> int:
-    """First band position with n far pages: the window's last W - 1 - 64 n tokens, its start rounded up to a page
-    boundary, so every older token lies in a whole candidate page."""
-    return -(-(end - window + 1 + n * PAGE) // PAGE) * PAGE
+def band_start(end: int, window: int, n: int, align: int = PAGE) -> int:
+    """First band position with n far pages: the window's last W - 1 - 64 n tokens, its start rounded up to `align` (a
+    multiple of the page), so every older token lies in a whole candidate page and the band starts a KV page."""
+    return -(-(end - window + 1 + n * PAGE) // align) * align
 
 
 def page_mass(q: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
@@ -110,8 +112,11 @@ class DraftFarPages:
             raise ValueError("SGLANG_DFLASH_DRAFT_PAGES needs a draft with default RoPE")
         if self.pages * PAGE >= self.window:
             raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES={self.pages} leaves no band of the draft's {self.window}-token window")
-        if PAGE % max(1, worker.page_size) != 0:
-            raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES needs a page size dividing {PAGE}, got {worker.page_size}")
+        # the band starts a KV page and the packed pages fill whole KV pages: n drops in steps that keep that
+        self.align = math.lcm(PAGE, max(1, int(worker.page_size)))
+        self.step = self.align // PAGE
+        if self.pages % self.step != 0:
+            raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES={self.pages}: pages x {PAGE} must fill whole KV pages of {worker.page_size}")
         if not 0 <= self.scan_layer < len(attns):
             raise ValueError(f"SGLANG_DFLASH_DRAFT_SCAN_LAYER must name one of the draft's {len(attns)} layers")
         self.layer_ids = [a.attn.layer_id for a in attns]
@@ -127,7 +132,7 @@ class DraftFarPages:
         dtype = self.kv_pool._get_key_buffer(self.layer_ids[0]).dtype
         if dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES re-rotates cached keys; the draft KV cache is {dtype}")
-        self.tp = worker.draft_model_runner.tp_group
+        self.tp = getattr(worker.draft_model_runner, "tp_group", None)
         slots = int(self.target_req_to_token.shape[0])
         n = self.pages * PAGE
         loc = self._reserve(worker.draft_model_runner.token_to_kv_pool_allocator, slots * n)
@@ -180,11 +185,11 @@ class DraftFarPages:
             low = max(0, end - self.context)
             first = -(-low // PAGE)
             n = self.pages
-            while n and band_start(end, self.window, n) // PAGE - first < n:  # fewer whole pages before a shorter band
-                n -= 1
+            while n and band_start(end, self.window, n, self.align) // PAGE - first < n:  # fewer pages, a shorter band
+                n -= self.step
             if not n:
                 continue
-            start = band_start(end, self.window, n)
+            start = band_start(end, self.window, n, self.align)
             held = torch.arange(low, end, device=self.device)
             locs = self.target_req_to_token[slot, low:end].to(torch.int64)
             keys = rotate(self.kv_pool._get_key_buffer(self.layer_ids[self.scan_layer])[locs], held, self.cos_sin, self.neox, -1.0)
