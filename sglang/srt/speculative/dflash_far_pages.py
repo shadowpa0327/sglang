@@ -130,9 +130,7 @@ class DraftFarPages:
         self.tp = worker.draft_model_runner.tp_group
         slots = int(self.target_req_to_token.shape[0])
         n = self.pages * PAGE
-        loc = worker.draft_model_runner.token_to_kv_pool_allocator.alloc(slots * n)
-        if loc is None:
-            raise RuntimeError(f"SGLANG_DFLASH_DRAFT_PAGES: no room for {slots * n} scratch KV slots")
+        loc = self._reserve(worker.draft_model_runner.token_to_kv_pool_allocator, slots * n)
         self.scratch = loc.view(slots, n).to(self.draft_req_to_token.dtype)
         # The scan layer copies its (post-RoPE) queries here inside the draft forward, CUDA graphs included
         rows = slots * self.block
@@ -143,6 +141,25 @@ class DraftFarPages:
         self.rounds = self.packed_rounds = 0
         logger.info("DFLASH far pages: %d pages of %d from %d tokens, %d back, scan layer %d, window %d, %d scratch slots",
                     self.pages, PAGE, self.pages_from, self.context, self.scan_layer, self.window, slots * n)
+
+    @staticmethod
+    def _reserve(alloc, tokens: int) -> torch.Tensor:
+        """Take the pool's top pages out of the allocator for good (its size shrinks with them, so the idle leak check
+        stays balanced and a clear() cannot hand them back), and return their token slots."""
+        if not all(hasattr(alloc, a) for a in ("num_pages", "free_pages", "size", "page_size")):
+            raise NotImplementedError(f"SGLANG_DFLASH_DRAFT_PAGES: cannot reserve scratch slots from {type(alloc).__name__}")
+        ps = int(alloc.page_size)
+        need = -(-tokens // ps)
+        if hasattr(alloc, "merge_and_sort_free"):
+            alloc.merge_and_sort_free()
+        top = torch.arange(alloc.num_pages - need + 1, alloc.num_pages + 1, dtype=torch.int64, device=alloc.free_pages.device)
+        free = torch.isin(alloc.free_pages, top)
+        if int(free.sum()) != need:
+            raise RuntimeError("SGLANG_DFLASH_DRAFT_PAGES: the pool's top pages are already in use")
+        alloc.free_pages = alloc.free_pages[~free]
+        alloc.num_pages -= need
+        alloc.size -= need * ps
+        return (top[:, None] * ps + torch.arange(ps, device=top.device)).reshape(-1)[:tokens]
 
     def plan(self, reqs, req_pool_indices: torch.Tensor, prefix_lens: torch.Tensor,
              draft_prefix_lens: torch.Tensor) -> List[Tuple[int, int]]:
