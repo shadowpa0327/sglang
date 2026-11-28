@@ -99,7 +99,7 @@ class DraftFarPages:
         windows = {int(a.sliding_window_size) for a in attns}
         if len(windows) != 1 or min(windows) <= 0:
             raise ValueError("SGLANG_DFLASH_DRAFT_PAGES needs a draft whose every layer is sliding-window attention, one window")
-        self.window = windows.pop()
+        self.window = windows.pop() + 1  # SGLang keeps window_left; the trained window W (HF sliding_window) is one more
         if not worker.use_compact_draft_cache or int(worker.draft_window_size) != self.window:
             raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES needs --speculative-draft-window-size {self.window} (the draft's window)")
         rope = getattr(worker.draft_model_runner.model_config.hf_config, "rope_scaling", None)
