@@ -277,6 +277,8 @@ class DFlashAttention(nn.Module):
         self.sliding_window_size, self.attn_type = _get_dflash_layer_attention_params(
             config, layer_id
         )
+        # Far pages (speculative/dflash_far_pages.py): the scan layer copies its block queries here
+        self.scan_q: Optional[torch.Tensor] = None
         draft_cfg = parse_dflash_draft_config(draft_hf_config=config)
         self.v_scale: Optional[float] = draft_cfg.attention_value_scale
         self.attention_sink_bias = None
@@ -366,6 +368,8 @@ class DFlashAttention(nn.Module):
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q, k = apply_qk_norm(q, k, self.q_norm, self.k_norm, self.head_dim)
             q, k = self.rotary_emb(positions, q, k)
+        if self.scan_q is not None:
+            self.scan_q[: q.shape[0]].copy_(q)
         if self.v_scale is not None:
             v = v * self.v_scale
         if self.attention_sink_bias is None:
