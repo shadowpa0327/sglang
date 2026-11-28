@@ -208,8 +208,9 @@ def attach(model, directory: str, revision: str | None = None, attention: bool =
             o = _load_w3(ckpt, f"layers.{i}.attn.o", device)
             if qkvg.out_features != QKVG_ROWS or wq.shape[0] != Q + K_ + V_ + R + G + keep.shape[0] - R:
                 raise ValueError(f"{name}: qkvr {tuple(wq.shape)} against the checkpoint's qkvg {qkvg.out_features}")
-            m_q = W3QKVRMethod(qkvr.quant_method, qkvg, keep)
-            m_o = at.W3Method(wo.quant_method, o, None, 128)
+            rows = 1 << 30 if os.environ.get("SGLANG_SHARAR_W3_ALLROWS") == "1" else 128  # every call size (scoring)
+            m_q = W3QKVRMethod(qkvr.quant_method, qkvg, keep, rows)
+            m_o = at.W3Method(wo.quant_method, o, None, rows)
             if check:
                 g = torch.Generator(device=device).manual_seed(4321 + i)
                 x = torch.randn(8, HIDDEN, device=device, dtype=torch.bfloat16, generator=g)
