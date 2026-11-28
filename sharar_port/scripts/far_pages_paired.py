@@ -58,7 +58,12 @@ def ik(tag, task, build):  # an Inkling arm: its tag minus the seed (GPQA / LCB)
 
 COMPARE = [  # model, task, rule, (pages off), (pages on)
     (FN_MODEL, "gpqa", "ungated s0.5", fn("fastqadu0.5", "gpqa", FN_OFF, "fn-ref"), fn("fastqadu0.5pg8", "gpqa", FN_ON, "fn-pages")),
-    (FN_MODEL, "lcb_v6", "ungated s0.5", fn("fastqadu0.5", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqadu0.5pg8", "lcb_v6", FN_ON, "fn-pages")),
+    # pages off pools the reference seeds (0, 1) with seeds run on this branch with pages off (2, 3: its hooks stay idle)
+    (FN_MODEL, "lcb_v6", "ungated s0.5", [fn("fastqadu0.5", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqadu0.5", "lcb_v6", FN_ON, "fn-pages")],
+     fn("fastqadu0.5pg8", "lcb_v6", FN_ON, "fn-pages")),
+    # the sweet-spot candidates after the LCB gap at s0.5 (2026-11-28): a lower s, and the gate
+    (FN_MODEL, "lcb_v6", "ungated s0.25", fn("fastqadu0.25", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqadu0.25pg8", "lcb_v6", FN_ON, "fn-pages")),
+    (FN_MODEL, "lcb_v6", "gated 3:2.0 s0.5", fn("fastqad32soft0.5", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqad32soft0.5pg8", "lcb_v6", FN_ON, "fn-pages")),
     (FN_MODEL, "ruler2-64k", "greedy 2:1.0", fn("fastqad", "ruler2-64k", FN_ON, "fn-pages"), fn("fastqadpg8", "ruler2-64k", FN_ON, "fn-pages")),
     (IK_MODEL, "gpqa", "gated 3:2.0 s0.25", ik(f"{IKG}-gpqa-g120k", "gpqa", "ik-ref"), ik(f"{IKG}-pg8-gpqa-g120k", "gpqa", "ik-pages")),
     (IK_MODEL, "lcb_v6_2408_2505", "gated 3:2.0 s0.25", ik(f"{IKG}-lcb_v6_2408_2505-g256k", "lcb_v6_2408_2505", "ik-ref"),
@@ -138,8 +143,13 @@ def main():
     rng, out, fam, skipped_all = np.random.default_rng(0), [], [], []
     B = {n: [rng.integers(0, n, n) for _ in range(4000)] for n in sorted(set(N.values()))}
     for model, task, rule, off, on in COMPARE:
-        (r0, sk0), (r1, sk1) = runs(off[0], off[1], off[2], task), runs(on[0], on[1], on[2], task)
-        skipped_all += sk0 + sk1
+        offs, ons = (s if isinstance(s, list) else [s] for s in (off, on))  # an arm may pool runs from several sources
+        r0, r1 = [], []
+        for specs, rs in ((offs, r0), (ons, r1)):
+            for spec in specs:
+                got, sk = runs(spec[0], spec[1], spec[2], task)
+                rs += got
+                skipped_all += sk
         if not r0 or not r1:
             print(f"{model} {task}: runs off {len(r0)}, on {len(r1)}: not yet")
             continue
@@ -152,9 +162,9 @@ def main():
         d = A1 - A0
         boot = np.array([100 * d[ix].mean() for ix in B[len(q)]])
         lboot = np.array([T1[ix].sum() / T0[ix].sum() for ix in B[len(q)]])
-        l0, l1 = logs(off[3]), logs(on[3])
+        l0, l1 = logs([p for s in offs for p in s[3]]), logs([p for s in ons for p in s[3]])
         a0, a1 = accept(l0), accept(l1)
-        rel = [relaxed_share(logs(off[4])), relaxed_share(logs(on[4]))]  # nan without counters (exact, or not kept)
+        rel = [relaxed_share(logs([p for s in specs for p in s[4]])) for specs in (offs, ons)]  # nan without counters
         out.append({"model": model, "task": task, "rule": rule, "runs_off": len(r0), "runs_on": len(r1), "problems": len(q),
                     "score_off": f"{100 * A0.mean():.2f}", "score_on": f"{100 * A1.mean():.2f}", "diff_pts": f"{100 * d.mean():.2f}",
                     "diff_lo": f"{np.percentile(boot, 2.5):.2f}", "diff_hi": f"{np.percentile(boot, 97.5):.2f}",
