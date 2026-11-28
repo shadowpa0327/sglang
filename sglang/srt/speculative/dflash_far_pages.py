@@ -102,9 +102,10 @@ class DraftFarPages:
         self.window = windows.pop() + 1  # SGLang keeps window_left; the trained window W (HF sliding_window) is one more
         if not worker.use_compact_draft_cache or int(worker.draft_window_size) != self.window:
             raise ValueError(f"SGLANG_DFLASH_DRAFT_PAGES needs --speculative-draft-window-size {self.window} (the draft's window)")
-        rope = getattr(worker.draft_model_runner.model_config.hf_config, "rope_scaling", None)
+        rope = getattr(worker.draft_model_runner.model_config.hf_config, "rope_scaling", None) or {}
+        rope_type = rope.get("rope_type", rope.get("type", "default"))  # transformers fills it from rope_parameters
         rot = attns[0].rotary_emb
-        if rope or type(rot).__name__ != "RotaryEmbedding":
+        if rope_type != "default" or type(rot).__name__ != "RotaryEmbedding":
             # composing rotations R(c - j) R(j) = R(c) is exact only for default RoPE (scaled RoPE rescales cos/sin)
             raise ValueError("SGLANG_DFLASH_DRAFT_PAGES needs a draft with default RoPE")
         if self.pages * PAGE >= self.window:
