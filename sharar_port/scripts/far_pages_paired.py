@@ -13,7 +13,7 @@ counts only on its build lineage (a commit whose source tree is identical to the
 of the arm's server logs' "accept len" lines; far-page share = packed draft rounds / all draft rounds (each pages server's
 last "DFLASH far pages" line, logged every 200 packed rounds); relaxed share = the servers' relaxed accepts (their
 SGLANG_DFLASH_RELAXED_STATS counters, where a run kept them) per accepted draft. RULER also runs each stack exact and Inkling
-at a tighter greedy margin (2:0.25) and a 2:0.5 rerun (-r1, the run-to-run noise of one greedy arm), pages off and on.
+at a tighter greedy margin (2:0.25), pages off and on; an Inkling RULER arm pools its replicate runs (-r<n>).
 
 Usage: python far_pages_paired.py [OUT_DIR]   (needs numpy)
 """
@@ -50,7 +50,7 @@ def fn(arm, task, port, build, log_arm=None):  # a Flash-Next arm: (run dirs, bu
 
 def ik(tag, task, build):  # an Inkling arm: its tag minus the seed (GPQA / LCB) or the full RULER tag
     tree = TREES["ik-ruler" if task.startswith("ruler") else "ik"]
-    runs = f"{IK_RUNS}/sweep_combo_{task}/{tag}" + ("" if task.startswith("ruler") else "-s[0-9]*")
+    runs = f"{IK_RUNS}/sweep_combo_{task}/{tag}" + ("*" if task.startswith("ruler") else "-s[0-9]*")  # RULER: + replicates -r<n>
     name = os.path.basename(runs)
     return (runs, build, tree, [f"{d}/inkling_combo_server_{name}_*.log" for d in IK_LOGS],
             [f"{d}/relaxed_stats_{name}_*.json" for d in IK_LOGS])
@@ -65,8 +65,6 @@ COMPARE = [  # model, task, rule, (pages off), (pages on)
      ik(f"{IKG}-pg8-lcb_v6_2408_2505-g256k", "lcb_v6_2408_2505", "ik-pages")),
     (IK_MODEL, "ruler2-64k", "greedy 2:0.5", ik("ik-dflash2-k2m0.5sinf-m4_12_48-fp8-ruler2-64k-l240", "ruler2-64k", "ik-pages"),
      ik("ik-dflash2-k2m0.5sinf-m4_12_48-fp8-pg8-ruler2-64k-l240", "ruler2-64k", "ik-pages")),
-    (IK_MODEL, "ruler2-64k", "greedy 2:0.5 rerun", ik("ik-dflash2-k2m0.5sinf-m4_12_48-fp8-ruler2-64k-l240-r1", "ruler2-64k", "ik-pages"),
-     ik("ik-dflash2-k2m0.5sinf-m4_12_48-fp8-pg8-ruler2-64k-l240-r1", "ruler2-64k", "ik-pages")),
     (IK_MODEL, "ruler2-64k", "greedy 2:0.25", ik("ik-dflash2-k2m0.25sinf-m4_12_48-fp8-ruler2-64k-l240", "ruler2-64k", "ik-pages"),
      ik("ik-dflash2-k2m0.25sinf-m4_12_48-fp8-pg8-ruler2-64k-l240", "ruler2-64k", "ik-pages")),
     (IK_MODEL, "ruler2-64k", "exact", ik("ik-dflash2-exact-m4_12_48-fp8-ruler2-64k-l240", "ruler2-64k", "ik-pages"),
