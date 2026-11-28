@@ -12,7 +12,7 @@
 #SBATCH --cpus-per-task=144
 #SBATCH -t 1-00:00:00
 #SBATCH -o /mnt/home/cchang/sglang/sharar_port/logs/fn_gpqa_%j.out
-PORT_ROOT=/ddn/scratch/cornell/cchang/sglang-fn-soft/sharar_port  # the soft-rule branch
+PORT_ROOT=/ddn/scratch/cornell/cchang/sglang-far-pages/sharar_port  # the far-pages branch (its scripts and its SGLang)
 export ENV_SH=$PORT_ROOT/scripts/env_gb200.sh PORT_ROOT
 source $ENV_SH
 EVAL=${EVAL:-/ddn/scratch/cornell/cchang/sharar-eval}  # the harness checkout (a pinned worktree keeps a sweep on one harness)
