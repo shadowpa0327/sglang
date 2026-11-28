@@ -64,6 +64,8 @@ COMPARE = [  # model, task, rule, (pages off), (pages on)
     # the sweet-spot candidates after the LCB gap at s0.5 (2026-11-28): a lower s, and the gate
     (FN_MODEL, "lcb_v6", "ungated s0.25", fn("fastqadu0.25", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqadu0.25pg8", "lcb_v6", FN_ON, "fn-pages")),
     (FN_MODEL, "lcb_v6", "gated 3:2.0 s0.5", fn("fastqad32soft0.5", "lcb_v6", FN_OFF, "fn-ref"), fn("fastqad32soft0.5pg8", "lcb_v6", FN_ON, "fn-pages")),
+    (FN_MODEL, "gpqa", "ungated s0.25", fn("fastqadu0.25", "gpqa", FN_OFF, "fn-ref"), fn("fastqadu0.25pg8", "gpqa", FN_ON, "fn-pages")),
+    (FN_MODEL, "gpqa", "gated 3:2.0 s0.5", fn("fastqad32soft0.5", "gpqa", FN_OFF, "fn-ref"), fn("fastqad32soft0.5pg8", "gpqa", FN_ON, "fn-pages")),
     (FN_MODEL, "ruler2-64k", "greedy 2:1.0", fn("fastqad", "ruler2-64k", FN_ON, "fn-pages"), fn("fastqadpg8", "ruler2-64k", FN_ON, "fn-pages")),
     (IK_MODEL, "gpqa", "gated 3:2.0 s0.25", ik(f"{IKG}-gpqa-g120k", "gpqa", "ik-ref"), ik(f"{IKG}-pg8-gpqa-g120k", "gpqa", "ik-pages")),
     (IK_MODEL, "lcb_v6_2408_2505", "gated 3:2.0 s0.25", ik(f"{IKG}-lcb_v6_2408_2505-g256k", "lcb_v6_2408_2505", "ik-ref"),
