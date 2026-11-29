@@ -31,7 +31,8 @@ import torch
 
 from sglang.srt.layers.quantization.sharar_w3 import w3
 
-HIDDEN, INTER, TOPK, EXPERTS = 2560, 640, 10, 512  # Flash-Next; Nemotron: 1024 (latent), 2688, 22, 512
+HIDDEN, INTER, TOPK, EXPERTS = 2560, 640, 10, 512  # Flash-Next; Nemotron: 1024 (latent), 2688, 22, 512; Inkling-2: 2304, 1152, 8, 128
+# EXPERTS is the kernel's expert capacity (and the "no expert" id), not a layer's expert count
 ORDER_IN_KERNEL = 640  # up to this many (row, k) pairs the kernel sorts them itself
 # From this many rows each pass of an expert (up to 112 pairs) runs in its own block, next to the expert's other passes,
 # so its weights stream from DRAM about once instead of once per pass. The same bits either way.
@@ -155,6 +156,13 @@ def calibrate(w13, s13, scale2_13, w2, s2, scale2_2, codebook="lloyd", ratios=RA
     return W3Experts.from_stacked(parts["w13"], parts["w2"], w13.shape[0]), report
 
 
+def inkling_act(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Inkling-2's expert activation (hibana/model/inkling/moe.py): softcap_4(gate) * sigmoid(gate) * softcap_25(up),
+    in FP32 (the kernel's `InklingShape::act`)."""
+    gate, up = gate.float(), up.float()
+    return 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate) * (25.0 * torch.tanh(up / 25.0))
+
+
 # ------------------------------------------------------------------ the kernel
 
 def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pairs: bool = False,
@@ -193,7 +201,8 @@ def quant_e4m3(t: torch.Tensor, stage: str) -> torch.Tensor:
 
 
 @torch.no_grad()
-def reference(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, quant=quant_e4m3) -> torch.Tensor:
+def reference(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, quant=quant_e4m3,
+              act=None) -> torch.Tensor:
     """The kernel's math in torch on the dequantized 3-bit weights (FP32 matmuls): x -> quant(x, "x"), fc1 -> up, gate
     in BF16, h = bf16(silu(gate) * up) (non-gated: bf16(relu(up)^2), FP32 square) -> quant(h, "h"), fc2 in FP32,
     weighted sum in selection order -> BF16."""
@@ -211,6 +220,9 @@ def reference(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: t
                 cache[e] = (w3.dequantize(experts.matrix(e, True))[inverse], w3.dequantize(experts.matrix(e, False)))
             w13, w2 = cache[e]
             h1 = (xd[r:r + 1] @ w13.T).to(torch.bfloat16).float()
-            h = (F.silu(h1[:, inter:]) * h1[:, :inter] if gate else torch.relu(h1).square()).to(torch.bfloat16)
+            if act is not None:  # e.g. inkling_act
+                h = act(h1[:, inter:], h1[:, :inter]).to(torch.bfloat16)
+            else:
+                h = (F.silu(h1[:, inter:]) * h1[:, :inter] if gate else torch.relu(h1).square()).to(torch.bfloat16)
             out[r] += float(weights[r, k]) * (quant(h, "h") @ w2.T)[0]
     return out.to(torch.bfloat16)

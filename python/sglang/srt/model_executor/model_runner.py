@@ -1365,14 +1365,24 @@ class ModelRunner:
         from sglang.srt.layers.quantization.sharar_w3 import attach as sharar_w3
 
         name = type(self.model).__name__
-        arch = "qwen3_5" if name.startswith("Qwen3_5") else "qwen4_exp" if name.startswith("Qwen4Exp") else None
+        arch = ("qwen3_5" if name.startswith("Qwen3_5") else "qwen4_exp" if name.startswith("Qwen4Exp")
+                else "inkling2" if name.startswith("Inkling2") else None)
         if arch is None and (os.environ.get("SGLANG_SHARAR_W3") or os.environ.get("SGLANG_SHARAR_CAPTURE")):
             raise ValueError(f"SGLANG_SHARAR_W3 / SGLANG_SHARAR_CAPTURE: no mapping for {name}")  # sharing needs none
         env = os.environ.get
         info = {}
-        if env("SGLANG_SHARAR_W3") and env("SGLANG_SHARAR_W3_TRUNK", "1") == "1":
+        if arch == "inkling2" and env("SGLANG_SHARAR_W3"):
+            # Hibana's Inkling-2-Mini W3 checkpoint: SGLANG_SHARAR_W3_TRUNK (attention, default 1) and
+            # SGLANG_SHARAR_W3_EXPERTS (routed experts, default 1 here) pick the parts; SGLANG_SHARAR_W3_CHECK=1 checks each
+            if env("SGLANG_SHARAR_TRUNK", "bf16") != "bf16":
+                raise ValueError("SGLANG_SHARAR_W3 with SGLANG_SHARAR_TRUNK=fp8: the attention projections take one or the other")
+            info["inkling_w3"] = sharar_w3.attach_inkling(
+                self.model, env("SGLANG_SHARAR_W3"), attention=env("SGLANG_SHARAR_W3_TRUNK", "1") == "1",
+                experts=env("SGLANG_SHARAR_W3_EXPERTS", "1") == "1", revision=env("SGLANG_SHARAR_W3_REVISION") or None,
+                check=env("SGLANG_SHARAR_W3_CHECK") == "1")
+        elif env("SGLANG_SHARAR_W3") and env("SGLANG_SHARAR_W3_TRUNK", "1") == "1":
             info["trunk"] = sharar_w3.attach(self.model, arch, revision=env("SGLANG_SHARAR_W3_REVISION") or None)
-        experts = env("SGLANG_SHARAR_W3") if env("SGLANG_SHARAR_W3_EXPERTS") == "1" else None
+        experts = env("SGLANG_SHARAR_W3") if env("SGLANG_SHARAR_W3_EXPERTS") == "1" and arch != "inkling2" else None
         sharing = tuple(int(v) for v in env("SGLANG_SHARAR_MOE").split(":")) if env("SGLANG_SHARAR_MOE") else None
         if experts or sharing:
             info["moe"] = sharar_w3.attach_moe(self.model, experts, sharing, get_parallel().tp_size, get_parallel().tp_rank)

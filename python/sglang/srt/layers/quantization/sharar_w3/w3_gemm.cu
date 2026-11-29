@@ -682,6 +682,8 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
 // The experts in this format (sharar/kernels/w3_moe.py), two geometries (`FlashNextShape`, `NemotronShape`):
 // - Flash-Next, gated: per expert one W3 matrix for fc1 (1280 x 2560, rows reordered so each 32-row block is sixteen
 //   up rows then the sixteen matching gate rows) and one for fc2 (2560 x 640); h = silu(gate) * up.
+// - Inkling-2-Mini, gated: fc1 2304 x 2304 (the same 16 up / 16 gate blocks), fc2 2304 x 1152, top 8;
+//   h = softcap_4(gate) * sigmoid(gate) * softcap_25(up) (InklingShape::act).
 // - Nemotron, non-gated: fc1 is up alone (2688 x 1024, the latent width in), fc2 1024 x 2688; h = relu(up)^2. A warp's
 //   32 fc1 rows are then one 32-group of h, quantized in registers (no shared tile).
 // Any row count, four launches, shapes fixed by M (graph-capturable, no host sync, no atomics in any sum):
@@ -714,6 +716,18 @@ struct FlashNextShape {
   static constexpr int H = 2560, I = 640, TOPK = 10;
   static constexpr bool GATED = true;  // fc1 rows: up and gate (2 I), h = silu(gate) * up
   static constexpr int N1 = 2 * I;      // fc1 rows per expert
+  static __device__ __forceinline__ float act(float gate, float up) { return gate / (1.f + __expf(-gate)) * up; }
+};
+// Inkling-2-Mini (Hibana W3 checkpoint): 128 softcapped-SwiGLU experts of width 1,152, top 8; fc1 rows in the same
+// 16 up / 16 gate blocks. h = softcap_4(gate) * sigmoid(gate) * softcap_25(up), softcap_c(z) = c tanh(z / c)
+// (hibana/model/inkling/moe.py; SGLang inkling2_moe._capped_swiglu).
+struct InklingShape {
+  static constexpr int H = 2304, I = 1152, TOPK = 8;
+  static constexpr bool GATED = true;
+  static constexpr int N1 = 2 * I;
+  static __device__ __forceinline__ float act(float gate, float up) {
+    return 4.f * tanhf(gate * 0.25f) / (1.f + __expf(-gate)) * (25.f * tanhf(up * 0.04f));
+  }
 };
 struct NemotronShape {
   static constexpr int H = 1024, I = 2688, TOPK = 22;
@@ -1178,7 +1192,7 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
           for (int i = 0; i < 2; ++i) {
             const int j = nt * 8 + 2 * t + i;
             const float u = bf16r(acc[mt][nt][2 * half + i] * rs[j]), gv = bf16r(acc[mt][nt + 2][2 * half + i] * rs[16 + j]);
-            hsm[m][warp * 16 + j] = bf16r(gv / (1.f + __expf(-gv)) * u);
+            hsm[m][warp * 16 + j] = bf16r(S::act(gv, u));
           }
       }
     }
@@ -1443,6 +1457,8 @@ torch::Tensor w3_moe(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, 
   const int64_t width = x.size(1), fc1 = row13.size(1);
   if (width == FlashNextShape::H && fc1 == FlashNextShape::N1)
     return run<FlashNextShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
+  if (width == InklingShape::H && fc1 == InklingShape::N1)
+    return run<InklingShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   if (width == NemotronShape::H && fc1 == NemotronShape::N1)
     return run<NemotronShape>(x, ids, weights, order, planes13, scales13, row13, planes2, scales2, row2, lut, lut2, e_lo, wide_rows, pairs);
   TORCH_CHECK(false, "w3_moe: no expert geometry with x width ", width, " and ", fc1, " fc1 rows per expert");

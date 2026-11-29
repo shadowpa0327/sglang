@@ -866,3 +866,223 @@ def attach_fp8_trunk(model, keep: str | None = None, check: bool = False) -> dic
         info["worst_rel_error"] = round(worst, 4)
     logger.info("sharar FP8 trunk: %s", info)
     return info
+
+
+# ------------------------------------------------------------------ Inkling-2-Mini (Hibana's W3 checkpoint)
+# yemara/Inkling-2-Mini-hibana-w3 (format 1, target revision c9d0283): per layer `attn.qkvg` [8192, 2304] = wq_du (3072)
+# . wk_dv (1024) . wv_dv (1024) . gate_attn (3072), `attn.o` [2304, 3072] = wo_ud, and the 128 routed experts
+# `experts.w13` [128 * 2304, 2304] (rows in the kernel's 16 up / 16 gate blocks) and `experts.w2` [128 * 2304, 1152].
+# As the checkpoint's README serves them: the experts read their 3-bit copies at every call (prefill too: the NVFP4 /
+# MXFP8 experts are released), the attention copies serve decode and verification calls only (prefill keeps BF16). The
+# relative-position (wr_du) and sink (attn_sink_proj) rows of SGLang's fused qkvr stay BF16. Activations: E4M3 per row
+# and 32-group (`w3.quant_groups`, inside the kernels). TP1 / EP1 only.
+
+INKLING_QKVR = ("q", "k", "v", "r", "gate", "sinks")  # SGLang's qkvr segments (inkling2_attn.split_sizes), pad after
+INKLING_W3_SEGMENTS = ("q", "k", "v", "gate")         # the checkpoint's qkvg rows, in order
+
+
+def _whole(ckpt: Checkpoint, name: str, device) -> "w3.W3Weight":
+    """Checkpoint matrix `name` as one W3Weight (TP1: no shard)."""
+    from sglang.srt.layers.quantization.sharar_w3 import w3
+    t, cb = ckpt.load(name)
+    levels = w3._codebook(cb)
+    planes, scales, row_scale = (t[k].contiguous().to(device) for k in ("planes", "scales", "row_scale"))
+    return w3.W3Weight(planes, scales, row_scale, row_scale.shape[0], planes.shape[1] * 128, levels, w3.lut_of(levels))
+
+
+class InklingQkvrW3:
+    """qkvr's quant method in decode / verify: the 3-bit qkvg rows (one W3 matrix) and the BF16 rows of the relative
+    projection, the sinks and any pad (one small matrix), joined in SGLang's segment order."""
+
+    def __init__(self, base, layer, weight, split_sizes):
+        self.base = base
+        self.w3 = weight
+        self.static_scale = None
+        sizes = dict(zip(INKLING_QKVR, split_sizes[:6]))
+        pad = sum(split_sizes[6:])
+        offs, o = {}, 0
+        for name in INKLING_QKVR:
+            offs[name] = (o, o + sizes[name])
+            o += sizes[name]
+        if o + pad != layer.weight.shape[0] or sum(sizes[n] for n in INKLING_W3_SEGMENTS) != weight.out_features:
+            raise ValueError(f"qkvr segments {split_sizes} against weight {tuple(layer.weight.shape)} and W3 {weight.out_features} rows")
+        rows = [torch.arange(*offs["r"]), torch.arange(*offs["sinks"]), torch.arange(o, o + pad)]
+        self.extra = layer.weight.detach()[torch.cat(rows).to(layer.weight.device)].contiguous()  # [r + sinks + pad, K] BF16
+        q, k, v, r, g, s = (sizes[n] for n in INKLING_QKVR)
+        self.cut = (q + k + v, r, r + s)  # W3 output [q k v | gate], extra [r | sinks pad]
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def _w3(self, x: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.layers.quantization.sharar_w3 import w3
+        y = w3.w3_linear(x.contiguous(), self.w3)
+        e = torch.nn.functional.linear(x, self.extra)
+        qkv, r, rs = self.cut
+        return torch.cat([y[:, :qkv], e[:, :r], y[:, qkv:], e[:, r:]], dim=1)
+
+    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None, *args, **kwargs):
+        from sglang.srt.layers.quantization.sharar_w3 import w3
+        m = x.shape[0] if x.dim() == 2 else x.numel() // x.shape[-1]
+        if _ACTIVE and x.dtype != torch.bfloat16:
+            _note(f"qkvr input {x.dtype}: original weights")
+        if not (_ACTIVE and x.dtype == torch.bfloat16 and m > 0):
+            return self.base.apply(layer, x, bias, *args, **kwargs)
+        _note("3-bit qkvr (q k v gate) in decode/verify")
+        if id(self) not in _COVERAGE["seen"]:
+            _COVERAGE["seen"].add(id(self))
+            if len(_COVERAGE["seen"]) == _COVERAGE["total"]:
+                logger.info("sharar W3: decode coverage %d/%d (every 3-bit linear served a decode/verify call)",
+                            len(_COVERAGE["seen"]), _COVERAGE["total"])
+        lead = x.shape[:-1]
+        x2 = x.reshape(-1, x.shape[-1])
+        y = self._w3(x2) if m <= w3.MAX_ROWS else torch.cat([self._w3(x2[i:i + w3.MAX_ROWS]) for i in range(0, m, w3.MAX_ROWS)])
+        y = y.view(*lead, y.shape[-1])
+        return y + bias if bias is not None else y
+
+
+class InklingW3Experts(torch.nn.Module):
+    """Inkling2Experts' forward on the checkpoint's 3-bit experts (`w3_moe`, InklingShape): every call, prefill included.
+    Returns the routed weighted sum (combine) or, for combine=False, that sum as a RoutedOutput with top_k 0."""
+
+    def __init__(self, base, experts):
+        super().__init__()
+        object.__setattr__(self, "base", base)  # not a child: its released NVFP4 parameters stay out of the module tree
+        self.w3 = experts
+        self.mega = None
+
+    def mega_local_input_rows(self, tokens):
+        return None
+
+    def _forward_mega(self, *args, **kwargs):
+        raise RuntimeError("Inkling W3 experts: MegaMoE is not supported")
+
+    def forward(self, x, weights, ids, combine=True):
+        from sglang.srt.layers.quantization.sharar_w3.w3_moe import w3_moe
+        from sglang.srt.models.inkling_common.inkling2_moe import RoutedOutput
+        if x.shape[0] == 0:
+            return x if combine else RoutedOutput(x, None, 0)
+        _note(f"3-bit routed experts ({'decode/verify' if _ACTIVE else 'other forwards'})")
+        out = w3_moe(self.w3, x.to(torch.bfloat16).contiguous(), ids, weights)
+        return out if combine else RoutedOutput(out, None, 0)
+
+
+@torch.no_grad()
+def _check_inkling_experts(base, experts, layer: int, device) -> tuple[float, float]:
+    """(kernel vs its torch reference on the dequantized 3-bit weights, kernel vs the checkpoint's NVFP4 / MXFP8
+    experts) relative errors on random rows and routing. The first is arithmetic only (about 1e-2: E4M3 rounding of h
+    in a different order); the second is the 3-bit fit (a wrong row order or activation gives about 1 or more)."""
+    from sglang.srt.layers.quantization.sharar_w3.w3_moe import w3_moe, reference, inkling_act
+    g = torch.Generator(device=device).manual_seed(4321 + layer)
+    e, h = experts.experts, experts.planes13.shape[2] * 128
+    x = torch.randn(12, h, device=device, dtype=torch.bfloat16, generator=g)
+    ids = torch.stack([torch.randperm(e, device=device, generator=g)[:8] for _ in range(12)]).int()
+    w = torch.sigmoid(torch.randn(12, 8, device=device, generator=g)) * 2.0
+    got = w3_moe(experts, x, ids, w).float()
+    ref = reference(experts, x, ids, w, act=inkling_act).float()
+    base_out = base(x, w, ids).float()
+    rel = lambda a, b: ((a - b).norm() / b.norm().clamp_min(1e-12)).item()
+    return rel(got, ref), rel(got, base_out)
+
+
+def attach_inkling(model, directory: str, attention: bool, experts: bool, revision: str | None = None,
+                   check: bool = False) -> dict:
+    """The checkpoint's 3-bit attention projections (decode / verify) and / or routed experts (every call)."""
+    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.layers.quantization.sharar_w3 import w3
+    par = get_parallel()
+    if par.tp_size != 1 or par.moe_ep_size != 1:
+        raise ValueError("Inkling W3: TP1 / EP1 only")
+    ckpt = Checkpoint(directory, revision)
+    device = next(model.parameters()).device
+    used, n_attn, n_exp, gib = set(), 0, 0, 0.0
+    lin_checks, exp_checks = [], []
+    for name, module in list(model.named_modules()):
+        if "visual" in name or "vision" in name or "mtp" in name:
+            continue
+        hit = re.search(r"(?:^|\.)layers\.(\d+)\.(attn\.qkvr|attn\.wo_ud|mlp\.experts)$", name)
+        if hit is None:
+            continue
+        i, kind = int(hit.group(1)), hit.group(2)
+        if kind == "attn.qkvr" and attention:
+            parent = model.get_submodule(name.rsplit(".", 1)[0])
+            weight = _whole(ckpt, f"layers.{i}.attn.qkvg", device)
+            if type(module.quant_method).__name__ != "UnquantizedLinearMethod":
+                raise ValueError(f"{name}: expected the BF16 qkvr, got {type(module.quant_method).__name__} (SGLANG_SHARAR_TRUNK=fp8?)")
+            module.quant_method = InklingQkvrW3(module.quant_method, module, weight, parent.split_sizes)
+            used.add(f"layers.{i}.attn.qkvg")
+        elif kind == "attn.wo_ud" and attention:
+            weight = _whole(ckpt, f"layers.{i}.attn.o", device)
+            if type(module.quant_method).__name__ != "UnquantizedLinearMethod":
+                raise ValueError(f"{name}: expected the BF16 wo_ud, got {type(module.quant_method).__name__}")
+            if weight.out_features != module.weight.shape[0] or weight.in_features != module.weight.shape[1]:
+                raise ValueError(f"{name}: W3 {weight.out_features}x{weight.in_features}, linear {tuple(module.weight.shape)}")
+            module.quant_method = W3Method(module.quant_method, weight, None, rows=0)  # decode / verify only
+            used.add(f"layers.{i}.attn.o")
+        elif kind == "mlp.experts" and experts:
+            from sglang.srt.layers.quantization.sharar_w3.w3_moe import W3Experts  # noqa: F401
+            block = model.get_submodule(name.rsplit(".", 1)[0])
+            if type(module).__name__ != "Inkling2Experts":
+                raise ValueError(f"{name}: expected Inkling2Experts, got {type(module).__name__}")
+            if module.mega is not None:
+                raise ValueError(f"{name}: MegaMoE is on; the W3 experts replace the routed computation")
+            ex = load_experts(ckpt, i, module.num_global_experts, 1, 0, device)
+            if check:
+                exp_checks.append((name, _check_inkling_experts(module, ex, i, device)))
+            for p in module.parameters(recurse=True):  # the NVFP4 / MXFP8 experts are not read again
+                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+            block.experts = InklingW3Experts(module, ex)
+            used.update({f"layers.{i}.experts.w13", f"layers.{i}.experts.w2"})
+            n_exp += 1
+            gib += ex.bytes / 2**30
+            continue
+        else:
+            continue
+        n_attn += 1
+        q = module.quant_method.w3
+        gib += (q.planes.numel() * 4 + q.scales.numel() + q.row_scale.numel() * 4) / 2**30
+        if check:
+            lin_checks.append((name, _check_inkling_linear(module)))
+    torch.cuda.empty_cache()
+    want = {n for n in ckpt.weights if (attention and ".attn." in n) or (experts and ".experts." in n)}
+    if want - used:
+        raise ValueError(f"{len(want - used)} checkpoint matrices not attached, e.g. {sorted(want - used)[:4]}")
+    if lin_checks:
+        _report("Inkling attention", lin_checks)
+    if exp_checks:
+        ka = [(n, a) for n, (a, _) in exp_checks]
+        kb = [(n, b) for n, (_, b) in exp_checks]
+        logger.info("sharar W3 check (Inkling experts, kernel vs torch reference of the 3-bit weights): mean %.4f max %.4f",
+                    sum(e for _, e in ka) / len(ka), max(e for _, e in ka))
+        if not max(e for _, e in ka) < 0.03:
+            raise ValueError(f"sharar W3 check failed: the expert kernel disagrees with its reference, {ka[:4]}")
+        _report("Inkling experts vs the checkpoint's NVFP4/MXFP8", kb)
+    _COVERAGE["total"] = n_attn
+    if attention:
+        w3._workspace(device, 16 * w3.MAX_ROWS * 34816, 1 << 16)
+    w3._module()
+    torch.cuda.synchronize()
+    info = {"attention_matrices": n_attn, "expert_layers": n_exp, "gib": round(gib, 2), "dir": str(directory),
+            "target_revision": ckpt.manifest.get("target_revision")}
+    logger.info("sharar W3 (Inkling): %s", info)
+    return info
+
+
+@torch.no_grad()
+def _check_inkling_linear(module) -> float:
+    """The 3-bit rows of an Inkling attention linear against its BF16 weights on random activations (qkvr: only its
+    q k v gate rows; the relative / sink rows are the BF16 weights themselves and must match exactly)."""
+    method = module.quant_method
+    k = module.weight.shape[1]
+    x = torch.randn(16, k, device=module.weight.device, dtype=torch.bfloat16)
+    ref = method.base.apply(module, x, None).float()
+    got = method._w3(x).float()
+    if isinstance(method, InklingQkvrW3):
+        qkv, r, rs = method.cut
+        bf16 = torch.zeros(ref.shape[1], dtype=torch.bool, device=ref.device)  # [q k v | r | gate | sinks pad]
+        bf16[qkv:qkv + r] = True
+        bf16[qkv + r + (method.w3.out_features - qkv):] = True
+        if not torch.allclose(got[:, bf16], ref[:, bf16], rtol=2e-2, atol=2e-2):
+            raise ValueError(f"qkvr BF16 rows differ: {(got[:, bf16] - ref[:, bf16]).abs().max().item()}")
+        got, ref = got[:, ~bf16], ref[:, ~bf16]
+    return ((got - ref).norm() / ref.norm().clamp_min(1e-12)).item()
