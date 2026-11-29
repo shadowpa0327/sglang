@@ -132,6 +132,10 @@ class W3QKVRMethod:
         return self.base.apply(layer, x, bias, *args, **kwargs)
 
 
+import os as _os
+_FP8_DECODE_ONLY = _os.environ.get("SGLANG_INKLING_FP8_DECODE_ONLY") == "1"  # attention: FP8 in decode / verify (and <= 128 rows), BF16 prefill
+
+
 def fp8_linear(x2: torch.Tensor, w: torch.Tensor, scale: torch.Tensor, out_dtype=torch.bfloat16) -> torch.Tensor:
     """W8A8: x [M, K] bf16 rounded to E4M3 per token (amax / 448), w [N, K] E4M3 with an FP32 scale per row."""
     m = x2.shape[0]
@@ -156,6 +160,8 @@ class FP8QKVRMethod:
 
     def apply(self, layer, x, bias=None, *args, **kwargs):
         from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        if _FP8_DECODE_ONLY and not (at._ACTIVE or x.numel() // x.shape[-1] <= 128):
+            return self.base.apply(layer, x, bias, *args, **kwargs)
         at._note("FP8 qkvr (Inkling)")
         x2 = x.reshape(-1, x.shape[-1]).contiguous()
         a = fp8_linear(x2, self.w, self.scale)
@@ -175,6 +181,8 @@ class FP8Method:
 
     def apply(self, layer, x, bias=None, *args, **kwargs):
         from sglang.srt.layers.quantization.sharar_w3 import attach as at
+        if _FP8_DECODE_ONLY and self.note != "FP8 head (Inkling)" and not (at._ACTIVE or x.numel() // x.shape[-1] <= 128):
+            return self.base.apply(layer, x, bias, *args, **kwargs)
         at._note(self.note)
         y = fp8_linear(x.reshape(-1, x.shape[-1]).contiguous(), self.w, self.scale, self.out_dtype).view(*x.shape[:-1], -1)
         return y + bias if bias is not None else y
