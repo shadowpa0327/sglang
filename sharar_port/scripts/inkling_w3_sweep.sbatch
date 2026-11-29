@@ -84,6 +84,7 @@ worker() {  # worker <gpu>: take units off the node's queue until it is empty
   local unit
   while unit=$(flock $Q.lock bash -c "head -1 $Q; sed -i 1d $Q") && [ -n "$unit" ]; do run_unit $1 "$unit"; done
 }
-for g in 0 1 2 3; do worker $g & done
+# one worker per visible GPU (a 2-GPU test-queue job runs two)
+for g in $(seq 0 $(( $(nvidia-smi -L | wc -l) - 1 ))); do worker $g & done
 wait
 echo "[$(date -Is)] done"
