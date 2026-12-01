@@ -51,6 +51,23 @@ def accept():  # (task, drafter, relax, moe, seed, w3) -> mean accept length
     return a
 
 
+def raw_relax(code):  # the run tag's relax code -> accept.tsv's K:M:s
+    m = re.fullmatch(r"k(.+)m(.+)s(.+)", code)
+    return "exact" if code == "exact" else f"1000000:inf:{code[1:]}" if code.startswith("u") else f"{m[1]}:{m[2]}:{m[3]}"
+
+
+def raw_moe(code):  # m4_12_48 -> 4:12:48, noshare -> none
+    return "none" if code == "noshare" else code[1:].replace("_", ":")
+
+
+def paired(rs, ref, q, rng):  # (diff pts, lo, hi) of rs against ref, paired by problem
+    P = np.array([np.mean([r[i]["correct"] for _, r in rs]) for i in q])
+    B0 = np.array([np.mean([r[i]["correct"] for _, r in ref]) for i in q])
+    d = P - B0
+    boot = [100 * d[rng.integers(0, len(q), len(q))].mean() for _ in range(4000)]
+    return f"{100 * d.mean():.2f}", f"{np.percentile(boot, 2.5):.2f}", f"{np.percentile(boot, 97.5):.2f}"
+
+
 def main():
     A, acc = runs(), accept()
     rng = np.random.default_rng(0)
@@ -64,7 +81,7 @@ def main():
         fin = [x["correct"] for _, r in rs for x in r.values() if not x["capped"]]
         toks = [x.get("completion_tokens") or 0 for _, r in rs for x in r.values()]
         relax_code = {"exact": "exact"}.get(rel, rel)
-        acc_runs = [acc.get((task, dr, {"exact": "exact"}.get(rel, rel), {"noshare": "none"}.get(moe, moe), str(s),
+        acc_runs = [acc.get((task, dr, raw_relax(rel), raw_moe(moe), str(s),
                              {"bf16": "none", "w3": "all", "w3exp": "experts", "w3attn": "attn"}[w3])) for s, _ in rs]
         acc_runs = [a for a in acc_runs if a is not None]
         row = {"model": "Inkling-2-Mini", "task": task, "cap_k": cap, "drafter": dr, "relax": relax_code, "moe": moe,
@@ -73,15 +90,16 @@ def main():
                "acc_per_run": " / ".join(f"{p:.1f}" for p in per_run),
                "capped_pct": f"{100 * np.mean(capped):.2f}", "finished_acc": f"{100 * np.mean(fin):.2f}" if fin else "",
                "mean_tokens": f"{np.mean(toks):.0f}", "accept_len": f"{np.mean(acc_runs):.3f}" if acc_runs else "",
-               "vs_release_pts": "", "lo": "", "hi": "", "release_runs": ""}
-        ref = A.get((task, dr, rel, moe, cap, "bf16"))
+               "vs_release_pts": "", "lo": "", "hi": "", "release_runs": "",
+               "vs_release_exact_pts": "", "exact_lo": "", "exact_hi": ""}
+        ref = A.get((task, dr, rel, moe, cap, "bf16"))  # the release with the same relax and sharing
         if w3 != "bf16" and ref:
-            P = np.array([np.mean([r[i]["correct"] for _, r in rs]) for i in q])
-            B0 = np.array([np.mean([r[i]["correct"] for _, r in ref]) for i in q])
-            d = P - B0
-            boot = [100 * d[rng.integers(0, len(q), len(q))].mean() for _ in range(4000)]
-            row.update({"vs_release_pts": f"{100 * d.mean():.2f}", "lo": f"{np.percentile(boot, 2.5):.2f}",
-                        "hi": f"{np.percentile(boot, 97.5):.2f}", "release_runs": len(ref)})
+            d, lo, hi = paired(rs, ref, q, rng)
+            row.update({"vs_release_pts": d, "lo": lo, "hi": hi, "release_runs": len(ref)})
+        ref0 = A.get((task, dr, "exact", "noshare", cap, "bf16"))  # the release, exact, no sharing
+        if ref0 and (w3, rel, moe) != ("bf16", "exact", "noshare"):
+            d, lo, hi = paired(rs, ref0, q, rng)
+            row.update({"vs_release_exact_pts": d, "exact_lo": lo, "exact_hi": hi})
         rows.append(row)
     if not rows:
         print("no complete runs")
@@ -92,13 +110,16 @@ def main():
         w.writeheader()
         w.writerows(rows)
     print(f"{OUT}/w3_paired.csv: {len(rows)} rows\n")
-    print("Inkling-2-Mini, W3 vs release (T 1.0, effort xhigh, 16 live, exact verification unless noted)")
-    print(f"{'task':18} {'cap':>5} {'drafter':8} {'arm':7} {'runs':>4} {'acc':>6} {'per run':>20} {'vs rel [95% CI]':>24} "
+    print("Inkling-2-Mini (T 1.0, effort xhigh, 16 live). vs rel: the release with the same relax and sharing; "
+          "vs rel exact: the release, exact, no sharing")
+    print(f"{'task':18} {'cap':>5} {'drafter':8} {'relax':12} {'moe':9} {'arm':7} {'runs':>4} {'acc':>6} {'per run':>20} "
+          f"{'vs rel [95% CI]':>24} {'vs rel exact [95% CI]':>24} "
           f"{'capped%':>8} {'fin acc':>8} {'tokens':>7} {'accept':>7}")
     for r in rows:
         ci = f"{r['vs_release_pts']} [{r['lo']}, {r['hi']}]" if r["vs_release_pts"] else "-"
-        print(f"{r['task']:18} {r['cap_k']:>4}K {r['drafter']:8} {r['arm']:7} {r['runs']:>4} {r['accuracy']:>6} {r['acc_per_run']:>20} "
-              f"{ci:>24} {r['capped_pct']:>8} {r['finished_acc']:>8} {r['mean_tokens']:>7} {r['accept_len']:>7}")
+        ce = f"{r['vs_release_exact_pts']} [{r['exact_lo']}, {r['exact_hi']}]" if r["vs_release_exact_pts"] else "-"
+        print(f"{r['task']:18} {r['cap_k']:>4}K {r['drafter']:8} {r['relax']:12} {r['moe']:9} {r['arm']:7} {r['runs']:>4} {r['accuracy']:>6} "
+              f"{r['acc_per_run']:>20} {ci:>24} {ce:>24} {r['capped_pct']:>8} {r['finished_acc']:>8} {r['mean_tokens']:>7} {r['accept_len']:>7}")
 
 
 if __name__ == "__main__":
