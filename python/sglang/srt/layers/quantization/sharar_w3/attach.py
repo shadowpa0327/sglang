@@ -466,9 +466,13 @@ class BudgetSigmoidGate(torch.nn.Module):
     logsigmoid-renormalized top-k weights times route_scale and the global scale): in decode and verify forwards the
     call's experts come from `route_budget_sigmoid` (the same rule as Nemotron's); other forwards use the gate as is."""
 
-    def __init__(self, base, keep: int, per_request: int, budget: int, name: str = ""):
+    def __init__(self, base, keep: int, per_request: int, budget: int, name: str = "", repeat: bool = True):
         super().__init__()
         self.base, self.keep, self.per_request, self.budget, self.name = base, keep, per_request, budget, name
+        # repeat: a row's unfilled slots name its top expert at weight 0 (the release's routed kernels need a real id);
+        # with the 3-bit experts (InklingW3Experts) they name no expert (id E), which w3_moe skips: repeats would give
+        # one expert up to rows x k pairs, past the <= 16-row kernel's one row tile (illegal access at 16 rows)
+        self.repeat = repeat
         self.rule = os.environ.get("SGLANG_SHARAR_MOE_RULE", "keep")  # "flashnext": sharar's Flash-Next floor
         if self.rule not in ("keep", "flashnext"):
             raise ValueError(f"SGLANG_SHARAR_MOE_RULE must be keep or flashnext, got {self.rule!r}")
@@ -499,7 +503,7 @@ class BudgetSigmoidGate(torch.nn.Module):
                                  "steps": steps, "logits": logits.detach().half().cpu()})
             _DUMP["call"] += 1
         ids, w = route_budget_sigmoid(logits, g.bias, g.topk, self.keep, self.budget, slots, steps,
-                                      per_request=self.per_request, repeat=True, rule=self.rule)
+                                      per_request=self.per_request, repeat=self.repeat, rule=self.rule)
         if _STATS:
             self._stats += _sharing_stats(logits, g.bias, g.topk, ids, w)
         return (w * g.route_scale * g._one).contiguous(), ids
@@ -635,7 +639,8 @@ def attach_moe(model, directory: str | None, sharing: tuple[int, int, int] | Non
             if ckpt is not None:
                 raise ValueError("3-bit routed experts are not ported for Inkling-2")
             keep, per_request, budget = sharing
-            block.gate = BudgetSigmoidGate(block.gate, keep, per_request, budget, name)
+            w3_experts = type(getattr(block, "experts", None)).__name__ == "InklingW3Experts"  # attach_inkling ran first
+            block.gate = BudgetSigmoidGate(block.gate, keep, per_request, budget, name, repeat=not w3_experts)
             blocks += 1
             continue
         if "mtp" in name or not (hasattr(block, "topk") and hasattr(block, "experts")):
