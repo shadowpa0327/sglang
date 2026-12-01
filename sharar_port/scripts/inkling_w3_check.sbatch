@@ -7,6 +7,8 @@
 # MXFP8 experts and the BF16 attention), every 3-bit attention linear served a decode/verify call (coverage 48/48), the
 # 3-bit experts served both decode/verify and the other forwards, and W3's GSM8K is within 4 points of the release's
 # on both settings.
+# RELAX (K:M:s) and MOE (keep:per_request:budget), job-wide: both servers run them (W3 + the stack against the release +
+# the stack); then the W3 server must also log expert sharing in decode/verify.
 #SBATCH -J ik-w3-check
 #SBATCH -p beta_test
 #SBATCH --qos=test
@@ -22,12 +24,14 @@ EVAL_G=$S/sharar-eval-effort
 EVAL_S=$S/sharar-eval-ik
 LOGS=$HOME/sglang/sharar_port/logs
 OUT=$S/sharar_port/runs_inkling/w3_check_$SLURM_JOB_ID; mkdir -p $OUT
+STACK_RELAX=$RELAX STACK_MOE=$MOE
 rev="$(git -C $WT branch --show-current)@$(git -C $WT rev-parse --short HEAD)$(git -C $WT diff --quiet || echo -dirty)"
-echo "[$(date -Is)] $(hostname) $rev, W3 $W3DIR, evals $(git -C $EVAL_G rev-parse --short HEAD) / $(git -C $EVAL_S rev-parse --short HEAD)"
+echo "[$(date -Is)] $(hostname) $rev, relax ${STACK_RELAX:-exact} moe ${STACK_MOE:-none}, W3 $W3DIR, evals $(git -C $EVAL_G rev-parse --short HEAD) / $(git -C $EVAL_S rev-parse --short HEAD)"
 SLOG() { echo $LOGS/inkling_w3_check_server_$1_$SLURM_JOB_ID.log; }
 serve() {  # serve <gpu> <port> <arm: w3 | base>
   (unset RELAX MOE TRUNK TRUNK_CHECK TWIST W3 W3_PARTS W3_CHECK; export WT SPEC=DSPARK MAXRUN=16 CTX=65536
    [ $3 = w3 ] && export W3=$W3DIR W3_CHECK=1
+   [ -n "$STACK_RELAX" ] && export RELAX=$STACK_RELAX; [ -n "$STACK_MOE" ] && export MOE=$STACK_MOE
    exec setsid $WT/sharar_port/scripts/inkling_serve.sh $1 $2) > $(SLOG $3) 2>&1 &
   echo $!
 }
@@ -56,7 +60,7 @@ wait "${evals[@]}"
 accept() { grep -oE 'accept len: [0-9.]+' $1 | grep -oE '[0-9.]+$' | awk '{s+=$1; n++} END {printf "%.3f", n ? s/n : 0}'; }
 a0=$(accept $(SLOG w3)); a1=$(accept $(SLOG base))
 kill -TERM -- -$p0 -$p1 2>/dev/null; wait
-python3 - "$OUT" "$(SLOG w3)" "$a0" "$a1" <<'EOF'
+STACK_MOE=$STACK_MOE python3 - "$OUT" "$(SLOG w3)" "$a0" "$a1" <<'EOF'
 import glob, json, re, sys
 out, log, a_w3, a_base = sys.argv[1], open(sys.argv[2], errors="ignore").read(), float(sys.argv[3]), float(sys.argv[4])
 res = {}
@@ -83,6 +87,9 @@ checks = {"attach checks ran (attention and experts)": "sharar W3 check (Inkling
           "results for both arms and modes": len(res) == 4,
           "W3 greedy GSM8K within 4 points of the release": near("greedy"),
           "W3 sampled GSM8K within 4 points of the release": near("sampled")}
+import os
+if os.environ.get("STACK_MOE"):
+    checks["expert sharing in decode/verify (W3 server)"] = "expert sharing in decode/verify" in log
 for k, ok in checks.items():
     print(f"{'PASS' if ok else 'FAIL'}: {k}")
 sys.exit(0 if all(checks.values()) else 1)
